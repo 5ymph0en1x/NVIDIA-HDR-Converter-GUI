@@ -98,13 +98,14 @@ def test_pictures_stay_on_the_card_for_a_conversion_and_the_file_is_the_referenc
     assert made["card"] == 0 and through_memory >= 10, "the reference way hands every picture over through memory"
     convert_video(wide_clip, tmp_path / "fast.mp4", chosen, card, engine=video_engine)
     assert made == {"card": through_memory, "memory": through_memory}, \
-        "with fewer frames written than read, the fast way leaves every one on the card"
+        "with one frame in three written, or fewer, the fast way leaves every one on the card"
     assert (tmp_path / "fast.mp4").read_bytes() == (tmp_path / "plain.mp4").read_bytes()
-    # every frame written: through memory is the faster way (measured), and the one taken
-    every = VideoSettings(render=RenderSettings(method="faithful", white_nits=300.0))
-    made.update(card=0, memory=0)
-    convert_video(wide_clip, tmp_path / "every.mp4", every, card, engine=video_engine)
-    assert made["card"] == 0 and made["memory"] >= 30
+    # every frame written, or one in two: through memory is the faster way (measured), and the one taken
+    for name, rate, count in (("every.mp4", None, 30), ("half.mp4", 24.0, 12)):
+        many = VideoSettings(render=RenderSettings(method="faithful", white_nits=300.0), frame_rate=rate)
+        made.update(card=0, memory=0)
+        convert_video(wide_clip, tmp_path / name, many, card, engine=video_engine)
+        assert made["card"] == 0 and made["memory"] >= count
 
 
 @needs_nvenc

@@ -38,6 +38,7 @@ way; that is checked on each machine, for each picture size, before it is relied
 import functools
 import logging
 import os
+import sys
 import queue
 import threading
 from fractions import Fraction
@@ -74,6 +75,8 @@ _TICK = 0.05                      # seconds between two looks at "did something 
 @functools.lru_cache(maxsize=1)
 def nvenc_available() -> bool:
     """True when the NVIDIA hardware H.264 encoder can actually be opened on this machine."""
+    if getattr(sys, "frozen", False) and torch.version.cuda is None:
+        return False  # The CPU portable must also run independently of the NVIDIA driver on hybrid PCs.
     try:
         cc = av.CodecContext.create("h264_nvenc", "w")
         cc.width, cc.height, cc.pix_fmt = 256, 144, "yuv420p"
@@ -264,10 +267,11 @@ class VideoWriter:
             rate = Fraction(frame_rate).limit_denominator(1001)
         # A segment is written once it is complete, which its encoder shows only when it
         # starts on its next one: the video reaches the file up to three segments behind
-        # the sound read with it. The muxer puts the two in order of
+        # the sound read with it, and the frames of a conversion in one pass wait a second
+        # and a half more. The muxer puts the two in order of
         # time as long as neither is this far ahead of the other; beyond, it would write
-        # as things come, and the file would depend on the moment. 10 s is its own value.
-        behind = max(10.0, 3.5 * SEGMENT_FRAMES / float(rate) + 2.0)
+        # as things come, and the file would depend on the moment. (10 s is its own value.)
+        behind = max(13.0, 3.5 * SEGMENT_FRAMES / float(rate) + 5.0)
         self._source = av.open(info.path)          # only for the audio stream templates
         self._out = av.open(self.tmp, "w", format="mp4", options={
             "movflags": "faststart", "max_interleave_delta": str(int(behind * 1_000_000))})

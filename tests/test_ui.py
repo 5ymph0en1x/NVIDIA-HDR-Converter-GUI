@@ -612,6 +612,26 @@ def test_progress_without_a_frame_count_does_not_claim_zero_percent(window):
     window._converting = False
 
 
+def test_the_line_of_the_run_follows_a_video_converted_in_one_pass(window):
+    """After the operator is chosen the file is read once more, or twice: the line goes on
+    from where it was, to the end, in both cases. (The third: a single pass that was given up
+    before its first picture, for want of memory.)"""
+    for stages, end in ((("method", "render"), 0.25), (("method", "analyse", "render"), 0.6),
+                        (("analyse", "render"), 0.45)):
+        window._converting, window._job_index, window._job_total, window._passes = True, 1, 1, []
+        window.queue_panel.set_overall(0.0)
+        if "method" not in stages:
+            window._on_item_progress(0, "render", 0, 100)
+        for stage in stages[:-1]:
+            window._on_item_progress(0, stage, 100, 100)
+        assert window.queue_panel.overall() == pytest.approx(end)
+        window._on_item_progress(0, "render", 1, 100)
+        assert end < window.queue_panel.overall() < end + 0.02
+        window._on_item_progress(0, "render", 100, 100)
+        assert window.queue_panel.overall() == pytest.approx(1.0)
+    window._converting = False
+
+
 def test_progress_text_always_fits_the_button(window):
     button = window.bar.convert
     window._converting, window._job_total, window._job_index = True, 15, 12

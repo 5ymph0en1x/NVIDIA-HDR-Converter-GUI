@@ -6,6 +6,7 @@ by the first. A grey of 40 nits came out at 102 of 255 in the preview and at 82 
 picture rendered for the file. Windows' answers are simulated here; nothing else is.
 """
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -35,12 +36,13 @@ def screens(monkeypatch):
 @pytest.fixture
 def asked(monkeypatch):
     """The white each conversion step was asked for: the render of a capture, the analysis
-    and the render of a video."""
+    and the render of a video (both of them, for a video converted in one pass)."""
     from hdr_blaster.engine import pipeline
     from hdr_blaster.video import job
 
     seen = {"capture": [], "analysis": [], "video": []}
     render, analyse_video, render_video = pipeline.render, job.analyse_video, job.render_video
+    convert_video = job.convert_video
 
     def spy_render(*args, **kwargs):
         seen["capture"].append((args[4] if len(args) > 4 else kwargs["settings"]).white_nits)
@@ -54,7 +56,12 @@ def asked(monkeypatch):
         seen["video"].append(settings.render.white_nits)
         return render_video(analysis, dst, settings, *args, **kwargs)
 
+    def spy_conversion(path, dst, settings, *args, **kwargs):
+        seen["analysis"].append(settings.render.white_nits)
+        return convert_video(path, dst, settings, *args, **kwargs)
+
     monkeypatch.setattr(pipeline, "render", spy_render)
+    monkeypatch.setattr(job, "convert_video", spy_conversion)
     monkeypatch.setattr(job, "analyse_video", spy_analysis)
     monkeypatch.setattr(job, "render_video", spy_video)
     return seen
@@ -92,6 +99,71 @@ def idle(window) -> bool:
 
 def white_shown(window):
     return window._facts["white_nits"] if window._facts else None
+
+
+def test_share_has_one_white_for_all_screens_and_formats(screens):
+    share = Options.from_dict({"target": "share"})
+    assert share.picture_key(FIRST) == share.picture_key(SECOND)
+    for screen in (FIRST, SECOND):
+        assert share.render_settings(screen=screen).white_nits == 203.0
+        assert share.video_settings(screen).render.white_nits == 203.0
+        assert share.render_settings(screen=screen, white_nits=420).white_nits == 203.0
+    for old in ({}, {"target": "bad setting"}):
+        assert Options.from_dict(old).render_settings(screen=SECOND).white_nits == 300
+
+
+@needs_capture
+def test_share_tracks_the_monitor_for_display_only(window, capture, screens, asked):
+    window.add_paths([str(capture)])
+    assert wait(lambda: white_shown(window) == 300)
+    window.target.setCurrentIndex(window.target.findData("share"))
+    assert wait(lambda: window._facts["export_white_nits"] == 203)
+    assert window._settings.value("options/target") == "share"
+    assert window.panel.options().target == "share"
+    original = window.backend._capture.still.jpeg
+    window.convert()
+    assert not window.target.isEnabled()
+    assert wait(lambda: idle(window))
+    assert capture.with_name("shot_SDR.jpg").read_bytes() == original
+    screens["window"] = FIRST
+    window._follow_screen()
+    assert wait(lambda: white_shown(window) == 480)
+    assert window.backend._capture.still.jpeg is original
+    assert window.bar.reveal.isVisible()
+    window.target.setCurrentIndex(window.target.findData("screen"))
+    assert wait(lambda: window._facts["export_white_nits"] == 480)
+    assert window.backend._capture.still.jpeg != original
+    assert not window.bar.reveal.isVisible()
+
+
+def test_share_video_keeps_analysis_and_encoded_file_across_screens(window, tmp_path, screens, asked, monkeypatch):
+    from hdr_blaster import preview
+
+    whites = []
+    render = preview.render
+
+    def observe(*args, **kwargs):
+        whites.append(args[4].white_nits)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(preview, "render", observe)
+    path = tmp_path / "clip.mp4"
+    clips.make_clip(path, frames=12, audio_streams=0)
+    window.target.setCurrentIndex(window.target.findData("share"))
+    window.add_paths([str(path)])
+    assert wait(lambda: window._facts and window._facts["final"])
+    assert whites and set(whites) == {203.0}
+    window.encoded_button.click()
+    assert wait(lambda: window._facts["result_tag"] == "Encoded MP4 SDR")
+    original = (Path(window.backend._preview_dir.name) / "preview.mp4").read_bytes()
+    screens["window"] = FIRST
+    window._follow_screen()
+    assert wait(lambda: white_shown(window) == 480)
+    assert window._facts["result_tag"] == "Encoded MP4 SDR"
+    window.convert()
+    assert wait(lambda: idle(window))
+    assert path.with_name("clip_SDR.mp4").read_bytes() == original
+    assert asked["analysis"] == asked["video"] == [203.0]
 
 
 # ------------------------------------------------------------------ the settings

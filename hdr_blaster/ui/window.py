@@ -9,23 +9,25 @@ from PySide6.QtCore import QUrl
 from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QMainWindow, QPushButton, QSlider, QVBoxLayout, QWidget
 
-from ..display import display_of_window, sdr_white_nits
+from ..display import REFERENCE_WHITE_NITS, display_of_window, sdr_white_nits
 from ..session import Options, Queue, collect, describe_output, display_name
 from .advanced import PANEL_WIDTH, AdvancedPanel
 from .controls import ActionBar, ElidedLabel
 from .queue_panel import QUEUE_WIDTH, QueueButton, QueuePanel
 from .viewer import CompareView, histogram_of
+from .widgets import Combo
 from .workers import Backend
 
 STAGES = {"method": "Choosing the operator", "analyse": "Analysing", "render": "Converting"}
 FILE_FILTER = "HDR captures and recordings (*.jxr *.mp4 *.mkv *.mov);;All files (*)"
 PICTURE_ROOM = 360          # what the picture keeps between the two panels; less, and one of them closes
-# The part of a file's conversion each pass stands for, by the pass it began with: a video
-# already analysed for its preview is only rendered, one whose operator is chosen by the
-# program is read three times. Rough shares of the time, for the line of the whole run.
-PASSES = {"method": {"method": (0.0, 0.25), "analyse": (0.25, 0.6), "render": (0.6, 1.0)},
-          "analyse": {"analyse": (0.0, 0.45), "render": (0.45, 1.0)},
-          "render": {"render": (0.0, 1.0)}}
+# The part of a file's conversion each pass stands for, by the passes made before it: a video
+# is most often read once, or twice when its operator is chosen by the program, and once more
+# when it has to be analysed first. Rough shares of the time, for the line of the whole run.
+PASSES = {(): {"method": (0.0, 0.25), "analyse": (0.0, 0.45), "render": (0.0, 1.0)},
+          ("method",): {"analyse": (0.25, 0.6), "render": (0.25, 1.0)},
+          ("analyse",): {"render": (0.45, 1.0)},
+          ("method", "analyse"): {"render": (0.6, 1.0)}}
 
 
 def clock(seconds: float) -> str:
@@ -62,7 +64,7 @@ class MainWindow(QMainWindow):
         self._run_options = {}
         self._job_index = self._job_total = 0
         self._panel_open = False
-        self._first_pass = None                    # the pass the file being converted began with
+        self._passes = []                          # what the file being converted was read for, before its rendering
         # The window moved, or came back to the front: once it has settled, see whether SDR
         # white still stands for what the picture on screen was made for.
         self._screen_check = QTimer(self)
@@ -96,6 +98,19 @@ class MainWindow(QMainWindow):
         row.addWidget(self.file_label, 3)
         row.addWidget(self.detail_label, 0)
         row.addSpacing(8)
+        self.target = Combo()
+        self.target.setAccessibleName("Export for")
+        self.target.addItem("This screen", "screen")
+        self.target.addItem(f"Sharing · {REFERENCE_WHITE_NITS:g} nits", "share")
+        self.target.setCurrentIndex(self.target.findData(self.options.target))
+        self.target.setSizeAdjustPolicy(Combo.AdjustToContents)
+        self.target.setToolTip(
+            "This screen follows the Windows SDR brightness of this display.\n"
+            f"Sharing uses a fixed {REFERENCE_WHITE_NITS:g}-nit white for every file, on every screen."
+        )
+        self.target.currentIndexChanged.connect(self._on_target)
+        row.addWidget(self.target)
+        row.addSpacing(6)
         self.open_button = QPushButton("Add files…")
         self.open_button.setProperty("role", "ghost")
         self.open_button.setCursor(Qt.PointingHandCursor)
@@ -335,9 +350,7 @@ class MainWindow(QMainWindow):
                         self.options.to_dict(), self._asked_box, self.viewer.hdr_ready(), self._screen())
 
     def _screen(self) -> str:
-        """The screen this window is on. The preview, the analysis of a video and the
-        conversion all ask it what SDR white stands for: the file is the picture previewed
-        only if it is made for the same white."""
+        """The monitor that presents both halves of the comparison."""
         return display_of_window(int(self.winId()))
 
     def _follow_screen(self) -> None:
@@ -347,10 +360,10 @@ class MainWindow(QMainWindow):
         is what is seen."""
         if self._facts is None or self.queue.current is None:
             return
-        white, _ = sdr_white_nits(self._screen())
-        if white != self._facts["white_nits"]:
-            if self._converting:
-                self._request_show()               # (the run in progress keeps the white it started with)
+        white, origin = sdr_white_nits(self._screen())
+        if (white, origin) != (self._facts["white_nits"], self._facts["white_source"]):
+            if self._converting or self.options.export_white(display_white=white) == self._facts["export_white_nits"]:
+                self._request_show()               # Move the preview without interrupting an encode.
             else:
                 self._restart_preview()
 
@@ -411,6 +424,7 @@ class MainWindow(QMainWindow):
         if request != self.backend.latest_show or item is None or facts["path"] != item.path:
             return                                         # an answer to a question we no longer ask
         self._facts = facts
+        self.target.setItemText(0, f"This screen · {facts['white_nits']:.0f} nits")
         self.viewer.set_pictures(before, after, fade=False, hdr=facts.get("hdr"),
                                  white_nits=facts["white_nits"])
         self.viewer.set_result_tag(facts["result_tag"])
@@ -498,6 +512,10 @@ class MainWindow(QMainWindow):
         self._scrub.start()
 
     # --------------------------------------------------------------- options
+    def _on_target(self, index: int) -> None:
+        self._apply(replace(self.options, target=self.target.itemData(index)))
+        self.panel.set_options(self.options)
+
     def _on_look(self, name: str) -> None:
         self._apply(replace(self.options, look=name, operator=""))
         self.panel.set_options(self.options)
@@ -506,7 +524,8 @@ class MainWindow(QMainWindow):
         self._apply(options)
 
     def _apply(self, options: Options) -> None:
-        picture_changed = options.picture_key() != self.options.picture_key()
+        screen = self._screen()
+        picture_changed = options.picture_key(screen) != self.options.picture_key(screen)
         item = self.queue.current
         if item is not None and item.kind == "image":
             picture_changed |= options.image_format != self.options.image_format
@@ -542,10 +561,9 @@ class MainWindow(QMainWindow):
         self.bar.convert.set_working("Starting…", 0.0)
         self.queue_panel.set_overall(0.0)
         self._refresh()
-        # the screen is named once, here: the whole run is made for the white of the
-        # screen the window is on as the conversion is asked for
+        # Freeze the export white once for every item, including files never previewed.
         screen = self._screen()
-        self._run_options = dict(self.options.to_dict(), white_nits=sdr_white_nits(screen)[0])
+        self._run_options = dict(self.options.to_dict(), white_nits=self.options.export_white(screen))
         self._convert.emit(jobs, self._run_options, screen)
 
     def cancel(self) -> None:
@@ -556,7 +574,7 @@ class MainWindow(QMainWindow):
 
     def _on_item_started(self, index: int) -> None:
         self._job_index += 1
-        self._first_pass = None
+        self._passes = []
         self.queue.items[index].state = "working"
         self._refresh()
         self.queue_panel.set_progress(index, "Starting…", None)
@@ -575,9 +593,10 @@ class MainWindow(QMainWindow):
         self.bar.convert.set_working(f"{prefix}{verb.lower() if prefix else verb}…{percent}", fraction)
         self.queue_panel.set_progress(index, f"{verb}…{percent}", fraction if counted else None)
         # the row follows the pass it names; the line of the whole run never goes back
-        if self._first_pass is None:
-            self._first_pass = stage if stage in PASSES else "render"
-        start, end = PASSES[self._first_pass].get(stage, (0.0, 1.0))
+        if stage != "render" and stage not in self._passes:
+            self._passes.append(stage)
+        before = tuple(p for p in self._passes if p != stage)
+        start, end = PASSES.get(before, {}).get(stage, (0.0, 1.0))
         whole = (self._job_index - 1 + start + (end - start) * fraction) / max(1, self._job_total)
         self.queue_panel.set_overall(max(whole, self.queue_panel.overall() or 0.0))
 
@@ -650,10 +669,11 @@ class MainWindow(QMainWindow):
         self.queue_button.set_count(len(self.queue.items))
         self.bar.looks.set_look(None if self.options.operator else self.options.look)
         self.bar.looks.setEnabled(not self._converting)
+        self.target.setEnabled(not self._converting)
         self.panel.setEnabled(not self._converting)
         saved = False
         if item and item.outputs and self._facts and self._facts.get("path") == item.path:
-            settings = dict(self.options.to_dict(), white_nits=self._facts["white_nits"])
+            settings = dict(self.options.to_dict(), white_nits=self._facts["export_white_nits"])
             saved = item.output_settings == settings and not self._converting
         if saved:
             count = len(self._saved_paths) if item.path in self._saved_paths else 1

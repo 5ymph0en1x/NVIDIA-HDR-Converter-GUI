@@ -45,11 +45,12 @@ def settings(method="punchy", **kwargs):
 
 # ------------------------------------------------------------- the happy path
 
-def test_conversion_keeps_frames_timestamps_and_audio_and_is_not_heavier(clip, device, video_engine, tmp_path):
+@pytest.mark.parametrize("one_pass", [True, False], ids=["one pass", "two passes"])
+def test_conversion_keeps_frames_timestamps_and_audio_and_is_not_heavier(clip, device, video_engine, tmp_path, one_pass):
     before = digest(clip)
     dst = tmp_path / "out.mp4"
     stages = []
-    report = convert_video(clip, dst, settings(), device, engine=video_engine,
+    report = convert_video(clip, dst, settings(), device, engine=video_engine, one_pass=one_pass,
                            progress=lambda stage, done, total: stages.append((stage, done, total)))
 
     source, out = clips.describe(clip), clips.describe(dst)
@@ -62,7 +63,8 @@ def test_conversion_keeps_frames_timestamps_and_audio_and_is_not_heavier(clip, d
     assert report.cuts == [0] and (report.width, report.height) == (256, 144)
     assert digest(clip) == before, "the source must never be touched"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["out.mp4"]
-    assert [s for s, _, _ in stages if s == "analyse"] == ["analyse"] * 40
+    analysed = 0 if one_pass and device.type == "cuda" else 40       # (the processor always takes two)
+    assert [s for s, _, _ in stages if s == "analyse"] == ["analyse"] * analysed
     assert stages[-1] == ("render", 40, 40)
     assert 40.0 < np.mean(out["mean_luma"]) < 200.0, "the picture should be a normally exposed image"
 
@@ -72,7 +74,7 @@ def test_auto_detect_uses_one_operator_for_the_whole_video(clip, device, video_e
     report = convert_video(clip, tmp_path / "auto.mp4", settings(method=None), device, engine=video_engine,
                            progress=lambda stage, done, total: stages.add(stage))
     assert report.method in SUPPORTED_TONE_MAPS
-    assert stages == {"method", "analyse", "render"}
+    assert stages - {"analyse"} == {"method", "render"}
 
 
 def test_every_frame_is_measured_once_then_replayed_frozen(clip, device, video_engine, tmp_path, monkeypatch):
@@ -86,7 +88,7 @@ def test_every_frame_is_measured_once_then_replayed_frozen(clip, device, video_e
     from hdr_blaster.engine import pipeline
     monkeypatch.setattr(job, "render", spy)
     monkeypatch.setattr(pipeline, "render", spy)       # the analysis reaches it through measure()
-    convert_video(clip, tmp_path / "out.mp4", settings(method="perceptual"), device, engine=video_engine)
+    convert_video(clip, tmp_path / "out.mp4", settings(method="perceptual"), device, engine=video_engine, one_pass=False)
     # one recording pass, then replays only (a second encode may replay them again)
     assert calls[:40] == ["record"] * 40
     assert set(calls[40:]) == {"replay"} and len(calls) % 40 == 0
@@ -232,7 +234,7 @@ def test_cancelling_leaves_nothing_behind(clip, device, video_engine, tmp_path):
             return seen.count(stage_to_stop) >= 5
 
         with pytest.raises(Cancelled):
-            convert_video(clip, tmp_path / "out.mp4", settings(), device, engine=video_engine,
+            convert_video(clip, tmp_path / "out.mp4", settings(), device, engine=video_engine, one_pass=False,
                           progress=progress, cancelled=cancelled)
         assert list(tmp_path.iterdir()) == [], f"files left after cancelling during {stage_to_stop}"
 
@@ -358,7 +360,8 @@ def test_recorded_parameters_do_not_stay_on_the_gpu(clip, device, video_engine, 
         return real(params, times, cuts, window_s=window_s)
 
     monkeypatch.setattr(job, "stabilise", spy)
-    report = convert_video(clip, tmp_path / "out.mp4", settings(method="neural"), device, engine=video_engine)
+    report = convert_video(clip, tmp_path / "out.mp4", settings(method="neural"), device, engine=video_engine,
+                           one_pass=False)
     assert seen["devices"] == {"cpu"} and seen["grid"] == torch.float16
     assert report.frames == 40
 
@@ -542,17 +545,17 @@ def test_if_the_card_stops_decoding_the_pass_starts_again_on_the_processor(clip,
 
     real, opened = reader._open_hardware, []
 
-    def fragile(stream):
+    def fragile(stream, on_card=False):
         opened.append(1)
         # the analysis is the first pass to open a decoder, the render the second
         fails = len(opened) == (1 if stage == "analyse" else 2)
-        return _GivesUp(real(stream), 15) if fails else real(stream)
+        return _GivesUp(real(stream, on_card), 15) if fails else real(stream, on_card)
 
     monkeypatch.setattr(reader, "_hardware_checked", dict(reader._hardware_checked))
     monkeypatch.setattr(reader, "_open_hardware", fragile)
     stages = []
     with caplog.at_level(logging.WARNING):
-        report = convert_video(clip, tmp_path / "out.mp4", settings(), device, engine=video_engine,
+        report = convert_video(clip, tmp_path / "out.mp4", settings(), device, engine=video_engine, one_pass=False,
                                progress=lambda s, done, total: stages.append((s, done)))
     assert "starting this pass again" in caplog.text
     assert reader.hardware_decoding(clip) is False, "the format is remembered as one the card does not decode"

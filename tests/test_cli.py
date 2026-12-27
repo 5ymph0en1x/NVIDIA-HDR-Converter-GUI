@@ -17,17 +17,17 @@ def run(*args, cwd=None):
                           capture_output=True, text=True, timeout=600)
 
 
-def test_the_version_is_3_1_3_everywhere():
+def test_the_version_is_consistent_everywhere():
     import hdr_blaster
 
-    assert hdr_blaster.__version__ == "3.1.3"
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert project["version"] == hdr_blaster.__version__
     done = run("--version")
-    assert done.returncode == 0 and done.stdout.strip().endswith("3.1.3"), done.stdout + done.stderr
+    assert done.returncode == 0 and done.stdout.strip().endswith(hdr_blaster.__version__), done.stdout + done.stderr
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"badge/version-{hdr_blaster.__version__}-" in readme
-    assert f"HDR_Blaster_v{hdr_blaster.__version__}-portable-win-x64.zip" in readme
+    assert f"HDR_Blaster_v{hdr_blaster.__version__}-portable.zip" in readme
+    assert f"HDR_Blaster_v{hdr_blaster.__version__}-cpu-portable.zip" in readme
     # The README tells what the program is. What each version brought is told in the release
     # notes, which it points to (the author, 2026-11-28: no more piling up of updates here).
     assert "What's new in" not in readme and "NVIDIA-HDR-Converter-GUI/releases" in readme
@@ -64,3 +64,23 @@ def test_the_video_command_renders_faithful_unless_told_otherwise(tmp_path):
     done = run("--convert-video", clip, "--method", "auto", cwd=tmp_path)
     assert done.returncode == 0, done.stdout + done.stderr
     assert "method=faithful" not in done.stdout and (tmp_path / "clip_SDR-2.mp4").exists()
+
+
+@pytest.mark.parametrize("command", ["--convert", "--convert-video"])
+def test_target_and_custom_white_are_exclusive_and_validated(command):
+    from hdr_blaster.cli import _cli_convert, _cli_convert_video
+
+    cli = _cli_convert if command == "--convert" else _cli_convert_video
+    for args in (["--target", "share", "--white", "300"], ["--target", "other"],
+                 ["--white", "nan"], ["--white", "0"], ["--white", "-1"], ["--white", "inf"]):
+        with pytest.raises(SystemExit) as error:
+            cli([command, "input", *args])
+        assert error.value.code == 2
+
+
+@pytest.mark.skipif(not SAMPLES, reason="no .jxr capture in samples/")
+def test_share_and_explicit_reference_produce_identical_jpegs(tmp_path):
+    for name, flag, value in (("fixed", "--white", "203"), ("shared", "--target", "share")):
+        result = run("--convert", SAMPLES[0], flag, value, "--out", tmp_path / name, cwd=tmp_path)
+        assert result.returncode == 0 and "white=203 nits" in result.stdout, result.stderr
+    assert (tmp_path / "fixed.jpg").read_bytes() == (tmp_path / "shared.jpg").read_bytes()

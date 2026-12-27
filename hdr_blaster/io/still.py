@@ -21,15 +21,25 @@ def srgb_profile() -> bytes:
     return bytes(profile)
 
 
-def quantize(picture, depth):
-    """Round with triangular dither of one output code, independent of other renders."""
-    maximum = (1 << depth) - 1
-    image = picture.detach().to(device="cpu", dtype=torch.float32).contiguous()
+@lru_cache(maxsize=1)
+def _dither(shape) -> torch.Tensor:
+    """The triangular dither of every picture of this size, in output codes. Always the
+    same one (the same picture gives the same file), so it is drawn once: that takes far
+    longer than using it. Kept in main memory; only the last size is."""
     rng = torch.Generator(device="cpu").manual_seed(42)
-    noise = torch.rand(image.shape, generator=rng) - torch.rand(image.shape, generator=rng)
-    image = (image + noise * (1.0 / maximum)).clamp_(0, 1)
-    rgb = image[0].permute(1, 2, 0).contiguous().numpy()
-    return np.rint(rgb * maximum).astype(np.uint8 if depth == 8 else np.uint16)
+    return torch.rand(shape, generator=rng) - torch.rand(shape, generator=rng)
+
+
+def quantize(picture, depth):
+    """Round with triangular dither of one output code, independent of other renders.
+    Computed where the picture is, each operation rounding on its own: a device then gives
+    the samples another gives (a multiply-add rounded once would not)."""
+    maximum = (1 << depth) - 1
+    image = picture.detach().to(dtype=torch.float32)
+    noise = _dither(tuple(image.shape)).to(image.device) * (1.0 / maximum)
+    codes = torch.round((image + noise).clamp_(0, 1) * maximum)
+    codes = codes[0].permute(1, 2, 0).to(torch.uint8 if depth == 8 else torch.uint16)
+    return codes.contiguous().cpu().numpy()
 
 
 def encode_jpeg(picture, quality):
@@ -57,9 +67,12 @@ class SdrStill:
                 rgb = np.array(image.convert("RGB"))
         else:
             rgb = self.tiff
-        # Normalize on the CPU before transfer so the same samples reach each backend.
-        rgb = rgb.astype(np.float32) / np.iinfo(rgb.dtype).max
-        return torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).contiguous().to(device)
+        # The value of each code is computed on the CPU and looked up on the device, so the
+        # same samples reach each backend (a card divides by multiplying by the inverse).
+        top = np.iinfo(rgb.dtype).max
+        values = torch.from_numpy(np.arange(top + 1, dtype=np.float32) / top).to(device)
+        codes = torch.from_numpy(rgb).to(device).permute(2, 0, 1).unsqueeze(0)
+        return values[codes.int()].contiguous()
 
     def write_jpeg(self, path):
         Path(path).write_bytes(self.jpeg)

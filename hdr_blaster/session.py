@@ -10,7 +10,7 @@ import re
 from dataclasses import asdict, dataclass, field, fields
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
-from .display import sdr_white_nits
+from .display import REFERENCE_WHITE_NITS, sdr_white_nits
 
 if TYPE_CHECKING:
     import torch
@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 # Faithful shows the scene at its own luminance; the three others grade it above its shadows.
 LOOKS: Dict[str, str] = {"Faithful": "faithful", "Natural": "natural", "Punchy": "punchy", "Golden": "golden"}
 DEFAULT_LOOK = "Faithful"
+EXPORT_TARGETS = ("screen", "share")
 
 # Advanced: a precise operator, which then replaces the look.
 OPERATORS: Dict[str, str] = {
@@ -81,6 +82,13 @@ class Options:
     use_gpu: bool = True
     use_fp16: bool = False
     show_histogram: bool = False
+    target: str = "screen"
+
+    def export_white(self, screen: str = "", *, display_white: Optional[float] = None) -> float:
+        """Resolve the file's white independently of the monitor used to display the SDR file."""
+        if self.target == "share":
+            return REFERENCE_WHITE_NITS
+        return reference_white(screen) if display_white is None else display_white
 
     def method(self) -> Optional[str]:
         """The engine's operator name, or None for Auto-select (the engine picks an operator
@@ -100,7 +108,7 @@ class Options:
         enhance = kind != "video" or self.video_enhance
         return RenderSettings(method=self.method(), color_strength=self.ai_color if enhance else 0.0,
                               edge_strength=self.sharpness if enhance else 0.0, use_enhancement=True,
-                              white_nits=reference_white(screen) if white_nits is None else white_nits)
+                              white_nits=self.export_white(screen, display_white=white_nits))
 
     def video_settings(self, screen: str = "", white_nits: Optional[float] = None) -> VideoSettings:
         from .video.job import VideoSettings
@@ -113,11 +121,11 @@ class Options:
 
     def picture_key(self, screen: str = "") -> tuple:
         """Changes exactly when the converted picture would change (not when only the file
-        format, the quality or the destination do). The screen's white is part of it."""
+        format, the quality or the destination do). Only the export white is part of it."""
         # (the frame rate alone changes no picture; with motion blur it decides whose light adds up)
         return (self.method(), self.pre_gamma, self.exposure, self.sharpness, self.ai_color,
                 self.video_enhance, self.video_fps if self.video_blur else 0,
-                self.use_gpu, self.use_fp16, reference_white(screen))
+                self.use_gpu, self.use_fp16, self.export_white(screen))
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -147,6 +155,8 @@ class Options:
             setattr(options, name, value)
         if options.look not in LOOKS:                 # includes "Auto", the first look of older versions
             options.look = DEFAULT_LOOK
+        if options.target not in EXPORT_TARGETS:
+            options.target = "screen"
         if options.operator not in OPERATORS.values():
             options.operator = ""
         if options.image_format not in IMAGE_FORMATS:
@@ -298,19 +308,30 @@ class Engines:
             self._cache[key] = make_engine(device, use_fp16=fp16)
         return self._cache[key], device
 
+    def give_memory_back(self) -> None:
+        """Let go of the card's memory that is kept for a next picture but holds nothing."""
+        if self._cache:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
 
 def convert_item(item: Item, options: Options, engine, device,
                  progress: Optional[Callable[[str, int, int], None]] = None,
                  cancelled: Optional[Callable[[], bool]] = None,
                  analysis: Optional[VideoAnalysis] = None, screen: str = "", prepared=None,
-                 white_nits: Optional[float] = None) -> List[str]:
+                 white_nits: Optional[float] = None, decoded=None,
+                 learned: Optional[Callable[[VideoAnalysis], None]] = None) -> List[str]:
     """Convert one queued file. Returns the files written. Raises :class:`Cancelled` when
     asked to stop (nothing is left behind), any other exception on failure.
 
     ``screen``: the screen the window is on. The file is made for the white of that
-    screen, as its preview was (see :func:`reference_white`)."""
+    screen, as its preview was (see :func:`reference_white`). ``decoded``: a capture
+    already decoded (see :class:`io.jxr.CapturesAhead`). ``learned`` is told the analysis a
+    video was converted with, when it was given none that suits: it is worth keeping."""
     from .engine.pipeline import prepare_capture
-    from .video.job import Cancelled, analyse_video, render_video
+    from .video.job import Cancelled, convert_video, render_video
 
     base = output_base(item.path, item.kind, options)
     if options.destination and not os.path.isdir(options.destination):
@@ -319,8 +340,11 @@ def convert_item(item: Item, options: Options, engine, device,
     if item.kind == "video":
         settings = options.video_settings(screen, white_nits)
         if analysis is None or analysis.src != item.path or not analysis.matches(settings):
-            analysis = analyse_video(item.path, settings, device, progress, cancelled, engine)
-        report = render_video(analysis, base + ".mp4", settings, device, progress, cancelled, engine)
+            report = convert_video(item.path, base + ".mp4", settings, device, progress, cancelled, engine)
+            if learned:
+                learned(report.analysis)
+        else:
+            report = render_video(analysis, base + ".mp4", settings, device, progress, cancelled, engine)
         return [report.dst]
 
     if progress:
@@ -330,7 +354,7 @@ def convert_item(item: Item, options: Options, engine, device,
     if prepared is None:
         from .io.jxr import read_capture
 
-        linear, loader = read_capture(item.path, device)
+        linear, loader = read_capture(item.path, device, decoded)
         prepared = prepare_capture(engine, linear, loader, options.render_settings(screen=screen, white_nits=white_nits),
                                    options.pre_gamma, options.exposure, options.image_format)
     if cancelled and cancelled():

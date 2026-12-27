@@ -141,6 +141,18 @@ def test_the_solar_disc_and_warm_sky_survive_sdr_quantisation(engine, device, wh
     assert float(sky8[0] - sky8[2]) >= 12
 
 
+@pytest.mark.parametrize("shape", [(257, 513), (385, 1920)])
+def test_cpu_strips_use_the_full_frame_peak_and_match_every_pixel(shape):
+    scene = torch.rand((1, 3, *shape), generator=torch.Generator().manual_seed(7)) * 1.4
+    scene[:, :, -1] = 9
+    peak = R.scene_peak(scene)
+    with torch.enable_grad():
+        expected = R.faithful_highlights(scene, peak)
+    with torch.inference_mode():
+        actual = R.faithful_highlights(scene, peak)
+    assert torch.equal(actual, expected)
+
+
 def test_neutral_highlights_retain_contrast_up_to_the_peak(device):
     peak = torch.tensor(5.0, device=device)
     ramp = torch.linspace(0.5, 5.0, 1001, device=device).view(1, 1, 1, -1).expand(1, 3, 1, -1)

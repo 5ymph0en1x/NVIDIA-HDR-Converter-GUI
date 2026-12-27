@@ -243,3 +243,88 @@ def test_large_values_are_smoothed_like_small_ones():
         got = out[i].stats["neural.grid"]
         assert got.dtype == torch.float16 and got.shape == (1, 12, 2, 4, 4)
         assert torch.allclose(got.double(), expected, atol=2e-3)
+
+
+# ------------------------------------------------ frames that are still coming
+
+def a_recording(seed, frames, changes=()):
+    """Frames as an analysis measures them: (parameters, times, signatures). ``changes``: the
+    frames where the picture turns into another one; some of them last, some do not."""
+    draw = torch.Generator().manual_seed(seed)
+    steps = torch.tensor([1 / 120, 1 / 60, 0.0, 1 / 40, 0.4])[
+        torch.multinomial(torch.tensor([0.6, 0.3, 0.02, 0.07, 0.01]), frames, True, generator=draw)]
+    times = torch.cumsum(steps.double(), 0).tolist()
+    pictures = torch.rand((2, 144), generator=draw)
+    which, thumbnails, params = 0, [], []
+    for i in range(frames):
+        which ^= i in changes
+        thumbnails.append((pictures[which] + 0.004 * torch.randn(144, generator=draw)).clamp(0, 1))
+        params.append(RenderParams(method="neural", stats={
+            "scene.peak": torch.rand((), generator=draw) * 9.0,                                    # upper
+            "edge.in_min": -torch.rand((1, 1, 1, 1), generator=draw),                              # lower
+            "lut3d.weights": torch.randn((1, 3), generator=draw),                                  # level
+            "neural.grid": torch.randn((1, 12, 2, 3, 3), generator=draw).half(),                   # level, large
+            "perceptual.key": torch.rand((), generator=draw) + 0.01}))                             # log_level
+    return params, times, torch.stack(thumbnails)
+
+
+def assert_same_parameters(actual, expected):
+    assert len(actual) == len(expected)
+    for i, (one, other) in enumerate(zip(actual, expected)):
+        assert one.method == other.method and one.frozen and list(one.stats) == list(other.stats)
+        for key, value in other.stats.items():
+            found = one.stats[key]
+            assert found.dtype == value.dtype and found.shape == value.shape and torch.equal(found, value), (i, key)
+
+
+@pytest.mark.parametrize("frames, changes", [
+    (1, ()), (3, ()), (260, ()), (420, (130,)), (420, (2, 130, 131, 260, 300, 418)),
+    (300, (100, 101, 102, 103, 104, 105, 200, 203))], ids=["one", "three", "a shot", "a cut", "cuts and flashes", "strobe"])
+@pytest.mark.parametrize("window_s", [1.0, 0.2, 0.0])
+def test_smoothing_while_the_frames_come_gives_the_bits_of_smoothing_them_all(frames, changes, window_s):
+    params, times, thumbnails = a_recording(frames + len(changes), frames, changes)
+    cuts = detect_cuts(thumbnails)
+    assert (len(cuts) > 1) == bool(changes), "the recording has the cuts it was made for"
+    expected = stabilise(params, times, cuts, window_s=window_s)
+
+    coming = temporal.WhileTheyCome(window_s)
+    settled = []
+    for p, t, thumbnail in zip(params, times, thumbnails):
+        settled += coming.add(p, t, thumbnail)
+        told = coming.cuts
+        assert told == cuts[:len(told)] and all(c in told for c in cuts if c < len(coming))
+    settled += coming.close()
+    assert coming.cuts == cuts
+    assert_same_parameters(settled, expected)
+
+
+def test_a_frame_is_settled_a_second_and_a_half_after_it():
+    """The frames wait in the card's memory until then: they must not wait for the whole shot."""
+    params, times, thumbnails = a_recording(5, 700)
+    coming, settled = temporal.WhileTheyCome(1.0), 0
+    for i, (p, t, thumbnail) in enumerate(zip(params, times, thumbnails)):
+        settled += len(coming.add(p, t, thumbnail))
+        # (a cut is known for one when the few frames after it have been seen)
+        due = sum(1 for k in range(i - 8) if times[k] < times[max(0, i - 8)] - 1.5)
+        assert due <= settled == len(coming) <= i + 1
+    assert settled > 500
+
+
+def test_what_needs_the_whole_shot_is_refused_rather_than_guessed():
+    """A vote is counted over the shot, and a value only some frames recorded is filled in
+    from the nearest that did, however far: neither can be known while the frames come."""
+    params, times, thumbnails = a_recording(3, 40)
+    voted = RenderParams(method="adaptive", stats={"adaptive.shadow_recovery": True})
+    with pytest.raises(temporal.NeedsEveryFrame):
+        temporal.WhileTheyCome(1.0).add(voted, 0.0, thumbnails[0])
+
+    coming = temporal.WhileTheyCome(1.0)
+    del params[20].stats["scene.peak"]
+    with pytest.raises(temporal.NeedsEveryFrame):
+        for p, t, thumbnail in zip(params, times, thumbnails):
+            coming.add(p, t, thumbnail)
+
+    coming = temporal.WhileTheyCome(1.0)
+    with pytest.raises(temporal.NeedsEveryFrame):                       # timestamps that go back
+        for p, t, thumbnail in zip(params, [0.0, 0.1, 0.05, 0.2], thumbnails):
+            coming.add(p, t, thumbnail)

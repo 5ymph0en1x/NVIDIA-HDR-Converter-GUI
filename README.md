@@ -9,7 +9,7 @@
 
 *NVIDIA HDR captures and recordings, converted to SDR files that keep what the game decided: JXR to JPEG or TIFF, HDR10 to H.264, in one window.*
 
-![Version](https://img.shields.io/badge/version-3.1.3-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-3.3.0-1f6feb?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0-2ea44f?style=for-the-badge)
@@ -17,7 +17,7 @@
 ![Input](https://img.shields.io/badge/in-JXR%20scRGB%20%C2%B7%20HDR10-e10098?style=for-the-badge)
 ![Output](https://img.shields.io/badge/out-JPEG%20%C2%B7%20TIFF%20%C2%B7%20H.264-fe7a16?style=for-the-badge)
 ![GPU](https://img.shields.io/badge/video-NVDEC%20%E2%86%92%20NVENC-76B900?style=for-the-badge&logo=nvidia&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-1%2C435-5c2d91?style=for-the-badge)
+![CPU](https://img.shields.io/badge/CPU-portable-5c2d91?style=for-the-badge)
 
 *Formerly **NVIDIA HDR Converter GUI**. `NHC.py` still starts it.*
 
@@ -33,20 +33,31 @@ Then you try to show it to someone. Forums, chats and most screens speak SDR: on
 
 But a game's HDR frame is not raw material. Somebody graded it. The shadows are where an artist put them.
 
-**HDR Blaster starts from the opposite rule: the picture is finished work.** Everything that fits under your screen's white is written as bright as you saw it. Shadows and mid-tones are not touched. Only the light that SDR cannot hold is negotiated, and it is negotiated so that a sun stays brighter than the sky around it.
+**HDR Blaster treats the picture as finished work.** You choose the white for your export. Faithful preserves shadows and mid-tones relative to that white and gently compresses the highlights so a sun stays brighter than the sky around it.
 
 And because "trust me" is not a method, the window shows both sides: the capture in real HDR on the left, and on the right the file you are about to write. Not a rendering of it. The file.
 
 ---
 
+## Choose where the picture is going
+
+The menu at the top of the window sets the white used for a whole batch of pictures and recordings.
+
+| Export for | When to use it | SDR white for the file |
+|---|---|---|
+| **This screen** (default) | Match what you see while playing on this display | Windows SDR brightness on this monitor, with a 203-nit fallback |
+| **Sharing** | Send a clip, post a screenshot or reproduce an export on another monitor | Fixed at 203 nits |
+
+In Sharing, moving the window changes how the monitor displays the preview. JPEG, TIFF and MP4 exports keep the same reference. The recipient’s display still sets its own physical brightness.
+
 ## What makes it different
 
-- 🎯 **Faithful by default.** A tone the game showed at 20 nits is written as 20 nits of your screen's white, whatever surrounds it. The only thing it measures on a picture is where its lights end. On the sample captures, the shadows of the result sit 0.00 level of 255 from the source's.
+- 🎯 **Faithful by default.** A tone the game showed at 20 nits is written as 20 nits relative to your chosen white, whatever surrounds it. The only thing it measures on a picture is where its lights end. On the sample captures, the shadows of the result sit 0.00 level of 255 from the source's.
 - 🪞 **The picture on the right is the file.** A capture is rendered once at its real size, dithered, encoded, and the *decoded file* is what you look at. **Convert** writes those very bytes. For a video, **Preview encoded MP4** shows the frames of the actual encode before you save it.
 - 🌅 **Lights keep their shape.** Most roll-offs arrive flat at white, so a sun and its sky end up the same white. Here the curve keeps a positive slope up to the scene's peak: on a Cyberpunk sunrise the solar disc stays 9.6 % brighter than the sky next to it (22.4 % in the HDR source; 1.8 % with the standard roll-off).
 - 🌈 **A neon stays a neon.** The hue of a light does not move as it is brought under white, and a saturated light keeps its dark channel dark instead of washing out to pastel.
-- 🖥️ **It asks your screen what white means.** On an HDR display, Windows decides how bright SDR white is. HDR Blaster reads that setting for the screen the window is on, so the two halves of the divider agree, and so does the file.
-- ⚡ **Video stays on the graphics card.** Decoded by NVDEC, rendered, encoded by NVENC, the three side by side. A one-minute 1440p recording at 120 fps converts in about 1.3 minutes on an RTX 4090. Audio is copied untouched, timestamps are the source's, and the result is never heavier than the source.
+- 🖥️ **It asks your screen what white means.** This screen uses the Windows SDR white for conversion. Sharing fixes the conversion at 203 nits and presents the resulting SDR file at the monitor's own brightness.
+- ⚡ **Video acceleration on NVIDIA.** NVDEC, rendering and NVENC run side by side. A one-minute 1440p recording at 120 fps converts in about a minute on an RTX 4090. The CPU edition decodes in software and encodes with libx264. Both copy the original audio and preserve the timestamps of the frames they keep.
 - 🧪 **Fast paths have to prove themselves.** Every accelerated stage is used only after it has produced, on *your* machine, exactly the bits of the plain one. If it does not, the plain one carries on, more slowly, and the log says so.
 - 🔁 **Same picture, same file.** The same capture with the same settings gives the same file, byte for byte, today and next year. And nothing is ever overwritten: results are named `<name>_SDR`, numbered if that name is taken.
 
@@ -60,7 +71,7 @@ For the curious, here is what happens between the capture and the file, and why 
 
 A JXR capture is floating-point **scRGB**: linear light, 1.0 = 80 nits, values far above 1 for lights and below 0 for colours outside BT.709. An SDR file has a single ceiling: white. The whole conversion hangs on one question: *how bright is that white?*
 
-On an HDR display the answer is a slider in Windows ("SDR content brightness"), often several hundred nits. HDR Blaster reads it for the screen its window is on and anchors everything to it: a grey of 40 nits is written at the level your SDR window shows at 40 nits. That is why, wherever the scene fits under white, the left and the right of the divider are the same picture. Without an HDR screen to ask, the anchor is 203 nits, the reference white of ITU-R BT.2408; `--white` sets it on the command line.
+On an HDR display the answer is a slider in Windows ("SDR content brightness"), often several hundred nits. **This screen** reads it for the monitor the window is on. A grey of 40 nits is written at the level your SDR window shows at 40 nits. **Sharing** uses 203 nits, the reference white of ITU-R BT.2408 and the application's fallback on an SDR screen. For example, a neutral 40-nit patch encodes near 123 out of 255 at 203 nits and 82 at 480 nits.
 
 ### 2. The shoulder
 
@@ -76,7 +87,11 @@ Games grade in wide gamuts, and scRGB stores what falls outside BT.709 as negati
 
 ### 4. Video: measure first, then render
 
-A video is read twice. The first pass measures each frame and finds the cuts; what it measured is then steadied *within each shot*, so the picture does not breathe when a light crosses the frame, and does change when the shot does. The second pass renders with those frozen parameters while decoding and encoding run alongside. If the card has two hardware encoders (an RTX 4090 does), both work, in segments of 250 frames, and the file is the same whether they work at once or in turn.
+Each frame is measured and the cuts are found; what was measured is then steadied *within each shot*, so the picture does not breathe when a light crosses the frame, and does change when the shot does. Only then is the frame rendered, with those frozen parameters.
+
+That takes no second reading of the file. What steadies a frame lies within a second and a half of it, so the decoded frames wait that long on the card, and are rendered and encoded while the ones behind them are measured. When the card is short of memory, on the processor, or for **Adaptive** (which votes over a whole shot), the file is read twice instead: slower, and the same file to the byte.
+
+If the card has two hardware encoders (an RTX 4090 does), both work, in segments of 250 frames, and the file is the same whether they work at once or in turn.
 
 Each stage of a frame, some ninety tensor operations when written plainly, is fused into one kernel on the card. Fast, and dangerous: a fused multiply-add rounds differently from a multiply followed by an add. So every fused stage is held, on its first frame and on inputs built to be difficult, against the plain stage; only identical bits earn it the job. The hardware decoder is treated the same way: its first frame is compared with the processor's.
 
@@ -103,10 +118,10 @@ The network renders the tones in between; its deep shadows and its lights are bo
   .jxr capture                         HDR10 recording
        │                                     │  NVDEC
        ▼                                     ▼
-  signed scRGB  ◄──── same engine ────►  signed scRGB  ──►  pass 1: measure, find the cuts
+  signed scRGB  ◄──── same engine ────►  signed scRGB  ──►  measure, find the cuts
        │                                     │                      │ parameters, steady per shot
        ▼                                     ▼                      ▼
-  look or operator, anchored on the screen's white  ◄───────────────┘
+  look or operator, anchored on the export white    ◄───────────────┘
        │                                     │
        ▼                                     ▼
   sRGB, dither, JPEG / TIFF            sRGB, 8-bit planes, NVENC (H.264) + the source's audio
@@ -135,23 +150,25 @@ None of this shows in a feature list. It is the difference between a file that l
 
 ## Get started
 
-1. Download `HDR_Blaster_v3.1.3-portable-win-x64.zip` from **[Releases](https://github.com/5ymph0en1x/NVIDIA-HDR-Converter-GUI/releases)**.
-2. Unzip it anywhere and start `HDR_Blaster_v3.1.3.exe`. Keep it next to its `_internal` folder: the two go together. No installer, no Python, no CUDA Toolkit; only a recent NVIDIA driver.
+1. Choose a portable build from **[Releases](https://github.com/5ymph0en1x/NVIDIA-HDR-Converter-GUI/releases)** or [build one locally](BUILD.md). For 3.3.0, `HDR_Blaster_v3.3.0-portable.zip` (1.76 GB) uses NVIDIA acceleration and `HDR_Blaster_v3.3.0-cpu-portable.zip` (224 MB) uses software processing.
+2. Unzip it anywhere and start `HDR_Blaster.exe`. Keep it next to its `_internal` folder. Both editions include Python and the models. The accelerated edition needs a recent NVIDIA driver.
 3. Drop a capture, a recording, several files or a whole folder on the window.
 4. Look. The HDR source is on the left of the divider, the SDR result on the right; drag the divider. For a video, the timeline picks the frame.
-5. Pick a look if you wish, and press **Convert**.
+5. Choose **This screen** or **Sharing**, pick a look if you wish, and press **Convert**.
 
 The result is written next to the source as `<name>_SDR.jpg` or `<name>_SDR.mp4`. With several files a queue opens on the left: one row per file, with its picture and where its conversion stands. Everything else lives in the **Advanced** panel: a precise operator, exposure and gamma, sharpness, AI colour, JPEG / TIFF / both, video quality, size and frame rate, a destination folder, GPU or CPU.
 
 ### Without the window
 
 ```bash
-python NHC.py --convert capture.jxr [--method punchy] [--format JPEG|TIFF|Both] [--white 203]
-python NHC.py --convert-video recording.mp4 [--method punchy] [--quality high|balanced|compact] [--height 1080] [--fps 60] [--blur]
+python NHC.py --convert capture.jxr --target share
+python NHC.py --convert capture.jxr --target screen --method punchy --format Both
+python NHC.py --convert-video recording.mp4 --target share --quality balanced --height 1080 --fps 60
+python NHC.py --convert-video recording.mp4 --white 300 --fps 60 --blur
 python NHC.py --version
 ```
 
-Both render Faithful unless told otherwise (`--method auto` lets the engine choose) and write `<name>_SDR` next to the source. A video is neither sharpened nor AI-coloured unless `--edge` or `--color` ask for it.
+Both commands default to Faithful and `--target screen` (the first HDR monitor, or 203 nits). Use either `--target` or a custom `--white NITS`. The console reports the resolved white. `--method auto` lets the engine choose. Files are written as `<name>_SDR` next to the source. Use `--edge` or `--color` to enable sharpening or AI colour on video.
 
 ### From source
 
@@ -163,7 +180,7 @@ pip install -r requirements.txt
 python NHC.py
 ```
 
-Python 3.14 or later. Install PyTorch first, from its own index, to get the CUDA build.
+Python 3.14 or later. For a CPU install, replace `cu130` with `cpu` in the PyTorch index URL.
 
 ---
 
@@ -189,10 +206,11 @@ Measured on an RTX 4090, on a one-minute 1440p recording at 120 fps (7,142 frame
 
 | | Time |
 |---|---|
-| Whole conversion, every frame | 1.3 min |
-| At 60 fps | 1.0 min |
-| At 30 fps | 0.95 min |
-| A setting changed on a 1440p capture, until the new file is on screen | 0.3 s |
+| Whole conversion, every frame | 57 s |
+| At 60 fps | 49 s |
+| At 30 fps | 33 s |
+| Ten 1440p captures converted in a row | 1.3 s |
+| A setting changed on a 1440p capture, until the new file is ready to show | 0.15 s |
 | From double-click to window | 1 s |
 
 ## Build, tests, layout
@@ -204,7 +222,7 @@ pip install pytest
 python -m pytest
 ```
 
-1,435 tests. They want real captures: put a few `.jxr` files in `samples/` first. Reading a capture, the colour models and the files written are checked against a frozen copy of the original application (`tests/legacy/`).
+Put real `.jxr` files in `samples/` first or point `HDR_BLASTER_SAMPLES` at a capture folder. Reading a capture, the colour models and the files written are checked against a frozen copy of the original application (`tests/legacy/`).
 
 ```
 NHC.py                  the launcher

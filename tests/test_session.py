@@ -201,10 +201,9 @@ def test_a_video_is_converted_and_an_analysis_is_reused(tmp_path, engines, monke
                            progress=lambda stage, done, total: stages.append(stage), analysis=analysis)
     assert [os.path.basename(p) for p in written] == ["clip_SDR.mp4"]
     assert set(stages) == {"render"}, "with a matching analysis the video is not analysed again"
-    stages.clear()
-    convert_item(Item(str(src), "video"), Options(look="Golden"), engine, device,
-                 progress=lambda stage, done, total: stages.append(stage), analysis=analysis)
-    assert "analyse" in stages, "another look needs its own analysis"
+    learned = []
+    convert_item(Item(str(src), "video"), Options(look="Golden"), engine, device, analysis=analysis, learned=learned.append)
+    assert [a.method for a in learned] == ["golden"], "another look needs its own analysis"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["clip.mp4", "clip_SDR-2.mp4", "clip_SDR.mp4"]
 
 

@@ -7,7 +7,8 @@ of work arrive from the window:
   request wins; older ones still waiting are dropped.
 * **analyse**: the first pass over a video, so its preview uses stabilized parameters and the
   conversion can skip that pass. Long. Abandoned as soon as the file or the picture
-  settings change.
+  settings change. A conversion asked for meanwhile finishes it and uses it, unless it
+  had only just begun: starting over in a single pass is then sooner done.
 * **convert**: the queue. Long. Stopped by ``stop_convert``.
 
 Each of the three is told which screen the window is on: what SDR white stands for is
@@ -28,6 +29,8 @@ import os
 import threading
 import tempfile
 from collections import deque
+from functools import partial
+from itertools import takewhile
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal, Slot
 
@@ -122,6 +125,7 @@ class Backend(QObject):
         self._busy = False
         self._thumbnails = deque()                 # files of the queue whose picture is still to be read
         self._converting = False                   # the queue is being converted: no picture is read meanwhile
+        self._begun = None                         # the job already begun by the analysis it will use
         self._thumbnail_due = False                # the next picture is already asked of this thread's loop
 
     # ----------------------------------------------------------------- engine
@@ -158,7 +162,7 @@ class Backend(QObject):
             # Gamma and Exposure are not part of the key: they never change the source. Nor is
             # the size shown: the source is kept at its real size, whatever the window's.
             file_key = _file_key(path)
-            key = (file_key, kind, round(time_s, 4), device.type, white)
+            key = (file_key, kind, round(time_s, 4), device.type)
             if key != self._source_key:
                 self._capture_key = self._capture = None
                 if kind == "video":
@@ -166,6 +170,8 @@ class Backend(QObject):
                 else:
                     self._source = preview.load_image(path, device, white_nits=white)
                 self._source_key = key
+            # A move affects the surface and the source view even when the file is fixed.
+            self._source.white_nits = white
             self._source.pre_gamma, self._source.exposure = chosen.pre_gamma, chosen.exposure
             preview.fit(self._source, box=(int(box[0]), int(box[1])))
             source, params, final, light = self._source, None, kind == "image", None
@@ -208,7 +214,7 @@ class Backend(QObject):
                 result_tag, final = "Encoded MP4 SDR", True
             else:
                 after = preview.render_preview(engine, source, video.render, params, light=light,
-                                               output_size=output_size(source, video.out_height))
+                                               output_size=output_size(source, video.out_height), follow_screen=False)
                 result_tag = "SDR before H.264"
 
             facts = {"kind": kind, "path": path, "result_tag": result_tag, "width": source.width, "height": source.height,
@@ -216,6 +222,7 @@ class Backend(QObject):
                      "method": source.method if final else None,
                      "neural_fallback": chosen.method() == "neural" and source.method == "perceptual",
                      "white_nits": source.white_nits, "white_source": white_source,
+                     "export_white_nits": chosen.export_white(display_white=white),
                      "peak_nits": source.peak_nits,
                      # for an HDR surface, and only while this screen really is in HDR
                      "hdr": preview.hdr_pictures(source, after) if hdr and white_source == "display" else None}
@@ -295,10 +302,11 @@ class Backend(QObject):
     def _analyse_video(self, file_key, chosen, settings, device, progress, cancelled, engine):
         from ..video.job import analyse_video
 
-        analysis = analyse_video(file_key[0], settings, device, progress, cancelled, engine)
+        self._keep_analysis(file_key, chosen, analyse_video(file_key[0], settings, device, progress, cancelled, engine))
+
+    def _keep_analysis(self, file_key, chosen, analysis):
         self.analysis = analysis
         self._analysis_input = (file_key, chosen.use_gpu, chosen.use_fp16)
-        return analysis
 
     def _encoded_path(self, file_key, settings, chosen):
         entry = self._encoded.get(file_key[0])
@@ -354,6 +362,27 @@ class Backend(QObject):
         """Let preview requests (and newly queued tasks) through between two frames."""
         QCoreApplication.processEvents()
 
+    WORTH_FINISHING = 0.25     # the share of an analysis that makes finishing it sooner done than a single pass
+
+    def _job_it_serves(self, file_key, chosen, settings, reached: float):
+        """The job of the queue, just asked for, that the analysis under way is the first
+        half of. None when the queue begins with something else, or when it is not worth it."""
+        from ..video.job import analysis_key
+
+        task = next((t for t in self._pending if t[0] == "convert"), None)
+        if task is None or not task[1]:
+            return None
+        _, jobs, options, screen = task
+        index, path, kind = jobs[0]
+        asked = Options.from_dict(options)
+        if (path != file_key[0] or kind != "video"
+                or (asked.use_gpu, asked.use_fp16) != (chosen.use_gpu, chosen.use_fp16)
+                or analysis_key(asked.video_settings(screen, options.get("white_nits"))) != analysis_key(settings)):
+            return None
+        # (the processor always takes two passes: whatever is done is gained)
+        single = self.engines.device_for(chosen).type == "cuda"
+        return index if reached >= self.WORTH_FINISHING or not single else None
+
     def _run_analysis(self, token: int, path: str, options: dict, screen: str = "") -> None:
         if token != self.analysis_token:
             return
@@ -373,13 +402,29 @@ class Backend(QObject):
             self.analysis_ready.emit(token)               # already known: nothing to do again
             return
 
+        reached, job = 0.0, None                          # job: the one of the queue it has become part of
+
         def progress(stage, done, total):
+            nonlocal reached
+            reached = done / total if total else 0.0
             if done % 8 == 0 or done == total:
-                self.analysis_progress.emit(token, done, total)
+                if job is None:
+                    self.analysis_progress.emit(token, done, total)
+                else:
+                    self.item_progress.emit(job, stage, done, total)
                 self._breathe()
 
         def cancelled():
-            return token != self.analysis_token or self.closing or any(t[0] == "convert" for t in self._pending)
+            nonlocal job
+            if job is None and any(t[0] == "convert" for t in self._pending):
+                job = self._job_it_serves(file_key, chosen, settings, reached)
+                if job is None:
+                    return True
+                self._begun = job
+                self.item_started.emit(job)
+            if job is not None:
+                return self.stop_convert or self.closing
+            return token != self.analysis_token or self.closing
 
         try:
             engine, device = self.engines.get(chosen)
@@ -391,7 +436,7 @@ class Backend(QObject):
             logging.exception("background analysis failed")   # the conversion will report it properly
 
     def _run_encode(self, token, path, options, screen):
-        from ..video.job import Cancelled, render_video
+        from ..video.job import Cancelled, convert_video, render_video
 
         def cancelled():
             return token != self.encode_token or self.closing
@@ -412,10 +457,12 @@ class Backend(QObject):
                 self.release_encoded_preview()
                 folder = tempfile.TemporaryDirectory(prefix="hdr-blaster-preview-")
                 try:
-                    if self._matching_analysis(file_key, chosen, settings) is None:
-                        self._analyse_video(file_key, chosen, settings, device, progress, cancelled, engine)
                     output = os.path.join(folder.name, "preview.mp4")
-                    render_video(self.analysis, output, settings, device, progress, cancelled, engine)
+                    if self._matching_analysis(file_key, chosen, settings) is None:
+                        report = convert_video(path, output, settings, device, progress, cancelled, engine)
+                        self._keep_analysis(file_key, chosen, report.analysis)
+                    else:
+                        render_video(self.analysis, output, settings, device, progress, cancelled, engine)
                     if cancelled() or file_key != _file_key(path):
                         raise Cancelled()
                     self._remember_video(file_key, settings, chosen, output)
@@ -434,17 +481,29 @@ class Backend(QObject):
         """Convert the jobs in order. Whatever happens, ``queue_finished`` is emitted: the
         window must never be left waiting."""
         self._converting = True
+        begun, self._begun = self._begun, None
+        ahead = None                                      # the captures that follow each other, decoded side by side
         try:
             load_engine()
+            from ..io.jxr import CapturesAhead
             from ..video.job import Cancelled
             from ..video.reader import UnsupportedVideo
 
             chosen = Options.from_dict(options)
             white = options.get("white_nits")
-            for index, path, kind in jobs:
+            for position, (index, path, kind) in enumerate(jobs):
                 if self.stop_convert or self.closing:
+                    if index == begun:                    # the window was told of it: tell it the end
+                        self.item_finished.emit(index, "cancelled", "", [])
                     break
-                self.item_started.emit(index)
+                if index != begun:
+                    self.item_started.emit(index)
+                if kind != "image" and ahead is not None:
+                    ahead.close()
+                    ahead = None
+                elif kind == "image" and ahead is None:
+                    ahead = CapturesAhead(path for _, path, _ in takewhile(lambda job: job[2] == "image",
+                                                                           jobs[position:]))
 
                 def progress(stage, done, total, index=index):
                     if done % 4 == 0 or done == total:
@@ -456,7 +515,7 @@ class Backend(QObject):
 
                 try:
                     engine, device = self.engines.get(chosen)
-                    analysis = None
+                    analysis = learned = None
                     if kind == "video":
                         settings = chosen.video_settings(screen, white)
                         file_key = _file_key(path)
@@ -472,14 +531,16 @@ class Backend(QObject):
                                 self.release_encoded_preview()
                             self.item_finished.emit(index, "done", "", [output])
                             continue
-                        if analysis is None:
-                            analysis = self._analyse_video(file_key, chosen, settings, device, progress, cancelled, engine)
-                    prepared = None
-                    if kind == "image" and self._capture_key == _capture_key(
-                            _file_key(path), chosen, chosen.render_settings(screen=screen, white_nits=white), device):
-                        prepared = self._capture
+                        learned = partial(self._keep_analysis, file_key, chosen)
+                    prepared = decoded = None
+                    if kind == "image":
+                        decoded = ahead.take(path)
+                        if self._capture_key == _capture_key(
+                                _file_key(path), chosen, chosen.render_settings(screen=screen, white_nits=white), device):
+                            prepared = self._capture
                     written = convert_item(Item(path=path, kind=kind), chosen, engine, device, progress,
-                                           cancelled=cancelled, analysis=analysis, screen=screen, prepared=prepared, white_nits=white)
+                                           cancelled=cancelled, analysis=analysis, screen=screen, prepared=prepared, white_nits=white,
+                                           decoded=decoded, learned=learned)
                     if kind == "video":
                         self._remember_video(file_key, settings, chosen, written[0])
                     self.item_finished.emit(index, "done", "", written)
@@ -492,5 +553,8 @@ class Backend(QObject):
                     logging.exception("conversion failed")
                     self.item_finished.emit(index, "failed", str(exc), [])
         finally:
+            if ahead is not None:
+                ahead.close()
             self._converting = False
             self.queue_finished.emit()
+        self.engines.give_memory_back()                   # a conversion that was stopped kept what its frames took

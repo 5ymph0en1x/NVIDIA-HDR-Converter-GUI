@@ -1,6 +1,6 @@
 """Converting one HDR10 video to SDR, start to finish.
 
-Two full-resolution passes over the file:
+What is done to a video is most simply said as two full-resolution passes over the file:
 
 1. **analyse** - every frame is measured as a rendering of it would measure it; what
    was measured is kept. Shots are detected. The picture itself is only made when
@@ -13,6 +13,14 @@ Two full-resolution passes over the file:
 With the Auto-detect operator there is a short pass before those, to choose the
 single operator the whole file is rendered with.
 
+On a graphics card a conversion does both in ONE pass (:func:`_in_one_pass`): the
+parameters of a frame depend on nothing further than a second and a half after it, so the
+frames wait that long on the card, and are rendered while the ones behind them are
+measured. The file is read and decoded once; it is the same file, byte for byte. Two
+passes remain for the processor, for a recording that is analysed first (its preview),
+for a card short of memory, and for the one rendering whose parameters need the whole
+shot (Adaptive).
+
 The stages of each pass run side by side (:mod:`.stages`): frames are decoded a few
 ahead, by the graphics card when it can, and encoded a few behind. Every function
 takes ``reference=True`` for the plain way instead (the processor decodes, one frame
@@ -24,7 +32,7 @@ import logging
 import math
 import os
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from bisect import bisect_left
@@ -39,13 +47,15 @@ from .colour import scrgb_to_engine, srgb_to_yuv420, yuv_to_scrgb
 from ..engine.params import RenderParams
 from .reader import (HardwareDecodingFailed, UnsupportedVideo, VideoInfo, check_supported, probe,
                      read_frames)
-from .stages import Ahead, Behind
-from .temporal import detect_cuts, frame_signature, stabilise
+from .stages import DEPTH, Ahead, Behind
+from .temporal import NeedsEveryFrame, WhileTheyCome, detect_cuts, frame_signature, stabilise, thumbnail
 from .writer import QUALITY, VideoWriter
 
 AUTO_SAMPLE_INTERVAL_S = 0.5      # Auto-detect looks at one frame out of every half second
+CPU_DEPTH = 2                    # bound the RAM held by decoded and encoded frames
 SIZE_ATTEMPTS = 5                 # encodes we are willing to do to stay under the source's size
 MIN_VIDEO_BIT_RATE = 20_000       # below this there is no picture left to speak of
+MEASURED_TOGETHER = 32            # frames whose measurements are brought back from the card in one go
 
 
 class Cancelled(Exception):
@@ -54,6 +64,10 @@ class Cancelled(Exception):
 
 class OutputTooLarge(Exception):
     """The result could not be made lighter than the source."""
+
+
+class _NoRoom(Exception):
+    """More frames would have to wait on the graphics card than it has memory for."""
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,7 @@ class VideoReport:
     cuts: List[int]
     width: int
     height: int
+    analysis: Optional["VideoAnalysis"] = field(default=None, repr=False)     # what the file was rendered with
 
     @property
     def fps(self) -> float:
@@ -127,6 +142,11 @@ def resize_for_output(picture, size):
                          align_corners=False, antialias=True).clamp(0.0, 1.0)
 
 
+def _every_frame(frame_rate: Optional[float], source_rate) -> bool:
+    """Whether a conversion at ``frame_rate`` writes every frame of the source."""
+    return not frame_rate or bool(source_rate and frame_rate >= float(source_rate) * 0.99)
+
+
 def frames_to_keep(times: Sequence[float], frame_rate: Optional[float], source_rate=None) -> List[bool]:
     """Which frames a conversion at ``frame_rate`` writes, one answer per frame.
 
@@ -138,7 +158,7 @@ def frames_to_keep(times: Sequence[float], frame_rate: Optional[float], source_r
     30, also when its timestamps are not quite regular (those of a capture never are): the
     cadence of what is left stays even. A rate the source does not exceed keeps everything.
     """
-    if not frame_rate or not times or (source_rate and frame_rate >= float(source_rate) * 0.99):
+    if not times or _every_frame(frame_rate, source_rate):
         return [True] * len(times)
     start, nearest = times[0], {}                    # tick -> (distance to it, frame)
     end = (times[-1] - start) * frame_rate + 1e-6    # the clock does not tick after the last frame
@@ -150,6 +170,42 @@ def frames_to_keep(times: Sequence[float], frame_rate: Optional[float], source_r
             nearest[tick] = (distance, index)        # (a tie goes to the earlier frame)
     chosen = {index for _, index in nearest.values()}
     return [index in chosen for index in range(len(times))]
+
+
+class KeepingOnTheWay:
+    """:func:`frames_to_keep` for frames that are still coming: ``keep`` holds the answers
+    that no later frame can change, those of every tick of the clock but the last one."""
+
+    def __init__(self, frame_rate: Optional[float], source_rate=None):
+        self.keep: List[bool] = []
+        self._rate = None if _every_frame(frame_rate, source_rate) else frame_rate
+        self._start = self._last = self._tick = None
+        self._nearest = (0.0, 0)                     # (distance to the tick, frame)
+        self._count = 0
+
+    def add(self, time_s: float) -> None:
+        index, self._count = self._count, self._count + 1
+        if self._rate is None:
+            self.keep.append(True)
+            return
+        if self._start is None:
+            self._start = time_s
+        self._last = time_s
+        position = (time_s - self._start) * self._rate
+        tick = math.floor(position + 0.5)
+        distance = abs(position - tick)
+        if tick != self._tick:
+            self._settle(index, True)
+            self._tick, self._nearest = tick, (distance, index)
+        elif distance < self._nearest[0] - 1e-9:
+            self._nearest = (distance, index)
+
+    def close(self) -> None:
+        if self._rate is not None and self._count:
+            self._settle(self._count, self._tick <= (self._last - self._start) * self._rate + 1e-6)
+
+    def _settle(self, until: int, reached: bool) -> None:
+        self.keep.extend(reached and i == self._nearest[1] for i in range(len(self.keep), until))
 
 
 def exposure_of(keep: Sequence[bool], cuts, index: int) -> Tuple[int, int]:
@@ -210,6 +266,24 @@ def _off_gpu(params: RenderParams) -> RenderParams:
     return RenderParams(method=params.method, stats=stats, frozen=params.frozen)
 
 
+def _off_gpu_together(recorded: Sequence[RenderParams], thumbnails: Sequence[torch.Tensor]):
+    """:func:`_off_gpu` for several frames, and their thumbnails: the same values, asked of
+    the card in one go. Asking for each frame's own as soon as it is measured makes the card
+    and the processor wait for each other at every frame."""
+    out = [RenderParams(method=p.method, stats=dict(p.stats), frozen=p.frozen) for p in recorded]
+    alike = {}                                       # values of one key and one shape
+    for i, params in enumerate(recorded):
+        for key, value in params.stats.items():
+            if torch.is_tensor(value):
+                alike.setdefault((key, value.shape, value.dtype, value.device), []).append((i, value.detach()))
+    for (key, shape, dtype, _), values in alike.items():
+        together = torch.stack([value for _, value in values])
+        together = together.to("cpu", torch.float16 if shape.numel() > 64 else dtype)
+        for (i, _), value in zip(values, together.unbind()):
+            out[i].stats[key] = value
+    return out, list(torch.stack(list(thumbnails)).cpu().unbind())
+
+
 def _on_device(params: RenderParams, device) -> RenderParams:
     stats = {}
     for key, value in params.stats.items():
@@ -257,7 +331,8 @@ def _frames(src, device, reference: bool, on_packet=None, wanted=None):
     or (``reference``) by the processor, one at a time, in this thread."""
     if reference:
         return contextlib.closing(read_frames(src, device, on_packet=on_packet, hardware=False, wanted=wanted))
-    return Ahead(lambda: read_frames(src, device, on_packet=on_packet, wanted=wanted))
+    return Ahead(lambda: read_frames(src, device, on_packet=on_packet, wanted=wanted),
+                 depth=CPU_DEPTH if torch.device(device).type == "cpu" else DEPTH)
 
 
 def _decoding_again(run):
@@ -268,6 +343,13 @@ def _decoding_again(run):
     except HardwareDecodingFailed as exc:
         logging.warning(f"{exc}; starting this pass again with the processor decoding")
         return run()
+
+
+def _operator_of(src, info, settings, engine, device, progress, cancelled, reference=False) -> str:
+    """The operator the file is rendered with: the one asked for, or Auto-detect's."""
+    if settings.render.method is not None:
+        return engine.tone_mapper.available_method(settings.render.method)
+    return _decoding_again(lambda: _choose_method(src, info, settings, engine, device, progress, cancelled, reference))
 
 
 def _choose_method(src, info, settings, engine, device, progress, cancelled, reference=False) -> str:
@@ -331,7 +413,8 @@ def _check_destination(src: str, dst: str, info: VideoInfo, settings: VideoSetti
 def analyse_video(src, settings: VideoSettings, device,
                   progress: Optional[Callable[[str, int, int], None]] = None,
                   cancelled: Optional[Callable[[], bool]] = None,
-                  engine=None, info: Optional[VideoInfo] = None, reference: bool = False) -> VideoAnalysis:
+                  engine=None, info: Optional[VideoInfo] = None, reference: bool = False,
+                  _method: Optional[str] = None) -> VideoAnalysis:
     """First pass: choose the operator (Auto-detect), measure every frame, find the shots,
     stabilise. Nothing is written. Raises :class:`Cancelled` when ``cancelled()`` turns true."""
     src = os.fspath(src)
@@ -340,33 +423,41 @@ def analyse_video(src, settings: VideoSettings, device,
         check_supported(info)
     engine = engine or make_engine(device)
     with torch.inference_mode():
-        method = settings.render.method
-        if method is None:
-            method = _decoding_again(lambda: _choose_method(src, info, settings, engine, device,
-                                                            progress, cancelled, reference))
-        else:
-            method = engine.tone_mapper.available_method(method)
+        method = _method or _operator_of(src, info, settings, engine, device, progress, cancelled, reference)
         render_settings = replace(settings.render, method=method)
         chain = _chain(device, reference)
 
         def measure_every_frame():
             recorded, times, pts, signatures = [], [], [], []
+            measured, seen = [], []                   # still on the card
+
+            def bring_back():
+                if measured:
+                    params, thumbnails = _off_gpu_together(measured, seen)
+                    recorded.extend(params)
+                    signatures.extend(thumbnails)
+                    measured.clear()
+                    seen.clear()
+
             with _frames(src, device, reference) as frames:
                 for frame in frames:
                     _check(cancelled)
                     linear = _to_engine(frame, info, settings, chain)
                     if reference:
-                        params = render(engine.tone_mapper, engine.loader, engine.processor, linear,
-                                        render_settings, release_cache=False)[1]
+                        recorded.append(_off_gpu(render(engine.tone_mapper, engine.loader, engine.processor, linear,
+                                                        render_settings, release_cache=False)[1]))
+                        signatures.append(frame_signature(frame.y, info.fmt.bit_depth))
                     else:
-                        params = measure(engine.tone_mapper, engine.loader, engine.processor, linear,
-                                         render_settings, release_cache=False)
-                    recorded.append(_off_gpu(params))
+                        measured.append(measure(engine.tone_mapper, engine.loader, engine.processor, linear,
+                                                render_settings, release_cache=False))
+                        seen.append(thumbnail(frame.y, info.fmt.bit_depth))
+                        if len(measured) == MEASURED_TOGETHER:
+                            bring_back()
                     times.append(frame.time_s)
                     pts.append(frame.pts)
-                    signatures.append(frame_signature(frame.y, info.fmt.bit_depth))
                     if progress:
                         progress("analyse", frame.index + 1, info.frames)
+            bring_back()
             return recorded, times, pts, signatures
 
         recorded, times, pts, signatures = _decoding_again(measure_every_frame)
@@ -378,66 +469,59 @@ def analyse_video(src, settings: VideoSettings, device,
                          cuts=cuts, key=analysis_key(settings))
 
 
-def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
-                 progress: Optional[Callable[[str, int, int], None]] = None,
-                 cancelled: Optional[Callable[[], bool]] = None,
-                 engine=None, _checked_size: Optional[tuple] = None,
-                 _started: Optional[float] = None, reference: bool = False) -> VideoReport:
-    """Second pass: render every frame with the analysis' parameters, encode, write.
+@dataclass
+class _Plan:
+    """What an encode must know of each frame. The lists have one entry per frame: all of
+    them after an analysis; in a single pass, at least those of the frames handed over."""
+    stable: List[RenderParams]                       # the parameters it is rendered with
+    keep: Sequence[bool]                             # whether it is written
+    cuts: Sequence[int]                              # the frames that begin a shot
 
-    The analysis must have been made with the same picture settings (``analysis.matches``);
-    quality, output size and frame rate are free. At a lower frame rate the frames written
-    are the very frames a conversion at the source's rate writes, fewer of them.
 
-    With ``motion_blur``, at a lower frame rate, each of them is rendered from the light of
-    all the frames it stands for, added up as a longer exposure adds it: the scene's linear
-    light is averaged (:func:`exposure_of` says over which frames), then rendered once with
-    the parameters of the frame that is kept."""
-    src, dst = analysis.src, os.fspath(dst)
-    started = _started if _started is not None else time.perf_counter()
-    if not analysis.matches(settings):
-        raise ValueError("this analysis was made with other picture settings: analyse again")
-    info, stable = analysis.info, analysis.params
-    size = _checked_size or _check_destination(src, dst, info, settings)
-    engine = engine or make_engine(device)
-    render_settings = replace(settings.render, method=analysis.method)
-    keep = frames_to_keep(analysis.times, settings.frame_rate, info.average_rate)
-    written = sum(keep)
-    blur = bool(settings.motion_blur) and written < len(keep)
-    cuts = set(analysis.cuts)
-    chain = _chain(device, reference)
-    # The file is the same whichever way the pictures reach the encoder, so the faster one
-    # is taken, as measured (RTX 4090, 1440p, frames a second of the source): every frame
-    # written, 173 through memory for 157 on the card; fewer frames written, 295 on the
-    # card for 253 through memory at 60 a second, 357 for 290 at 30.
-    on_card = not reference and written < len(keep)
-    to_light = yuv_to_scrgb if chain is None else chain.yuv_to_scrgb
-    to_planes = srgb_to_yuv420 if chain is None else chain.srgb_to_yuv420
+class _Encoding:
+    """Renders the frames of a video with their parameters, encodes and writes them.
 
-    def kept(index: int) -> bool:
-        return index >= len(keep) or keep[index]      # a frame past the analysis is looked at: it is an error
+    Called once per attempt at the file, with ``open_frames(on_packet)``: the frames of the
+    source in order, for a ``with`` block, whose sound goes to ``on_packet`` on the way.
+    Returns the writer, closed; leaves no file on failure."""
 
-    def encode_every_frame(budget: int, average: bool) -> VideoWriter:
-        """One encode of the whole file. Returns its writer, closed; leaves no file on failure."""
-        writer = VideoWriter(dst, info, quality=settings.quality,
-                             size=None if size == (info.width, info.height) else size,
+    def __init__(self, dst, info: VideoInfo, settings: VideoSettings, size: tuple, device, engine, method: str,
+                 progress, cancelled, reference: bool = False):
+        self.dst, self.info, self.settings, self.size, self.device = dst, info, settings, size, device
+        self.engine, self.progress, self.cancelled, self.reference = engine, progress, cancelled, reference
+        self.render_settings = replace(settings.render, method=method)
+        self.chain = _chain(device, reference)
+        fewer = not _every_frame(settings.frame_rate, info.average_rate)
+        self.blur = bool(settings.motion_blur) and fewer
+        # The file is the same whichever way the pictures reach the encoder, so the faster one
+        # is taken, as measured (RTX 4090, 1440p at 120 a second, the whole conversion): through
+        # memory for every frame, 21.8 s for 26.4 on the card, and for one in two, 16.1 for
+        # 17.5; on the card for one in four, 13.2 for 13.9.
+        self.on_card = not reference and fewer and settings.frame_rate * 3 <= float(info.average_rate or 0)
+
+    def __call__(self, open_frames, plan: _Plan, budget: int, average: bool) -> VideoWriter:
+        info, settings, engine, device = self.info, self.settings, self.engine, self.device
+        chain, blur, reference = self.chain, self.blur, self.reference
+        to_light = yuv_to_scrgb if chain is None else chain.yuv_to_scrgb
+        to_planes = srgb_to_yuv420 if chain is None else chain.srgb_to_yuv420
+        writer = VideoWriter(self.dst, info, quality=settings.quality,
+                             size=None if self.size == (info.width, info.height) else self.size,
                              max_bit_rate=budget, average=average, frame_rate=settings.frame_rate,
                              sessions=1 if reference else 2,      # the two hardware encoders at once, or in turns
-                             device=device if on_card else None)  # pictures left on the card, or through memory
+                             device=device if self.on_card else None)  # pictures left on the card, or through memory
         encoder = None
         try:
-            # Dropped frames are only counted, unless their light is wanted.
-            with _frames(src, device, reference, on_packet=writer.copy_packet,
-                         wanted=None if blur or written == len(keep) else kept) as frames:
-                encoder = None if reference else Behind(writer.encode)
+            with open_frames(writer.copy_packet) as frames:
+                depth = CPU_DEPTH if torch.device(device).type == "cpu" else DEPTH
+                encoder = None if reference else Behind(writer.encode, depth=depth)
 
                 def write(index: int, pts: int, light: torch.Tensor) -> None:
                     """Render the scene's light with the parameters of frame ``index``; encode."""
                     linear = scrgb_to_engine(light, settings.pre_gamma, settings.exposure)
                     srgb, _ = render(engine.tone_mapper, engine.loader, engine.processor, linear,
-                                     render_settings, params=_on_device(stable[index], device),
+                                     self.render_settings, params=_on_device(plan.stable[index], device),
                                      release_cache=False, fast=chain)
-                    srgb = resize_for_output(srgb, size)
+                    srgb = resize_for_output(srgb, self.size)
                     picture = writer.frame(pts, *to_planes(srgb))
                     if encoder is None:
                         writer.encode(picture)
@@ -450,10 +534,10 @@ def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
 
                 exposure, gathering = None, False     # motion blur: [frame, timestamp, light so far, frames in it]
                 for frame in frames:
-                    _check(cancelled)
-                    if frame.index >= len(stable):
+                    _check(self.cancelled)
+                    if frame.index >= len(plan.stable):
                         raise RuntimeError("the video changed since it was analysed")
-                    if keep[frame.index]:
+                    if plan.keep[frame.index]:
                         if exposure is not None:
                             finish(exposure)           # the picture before this one has all its light
                         light = to_light(frame.y, frame.u, frame.v, info.fmt)
@@ -463,19 +547,19 @@ def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
                             exposure = None
                             write(frame.index, frame.pts, light)
                     elif gathering:
-                        if frame.index in cuts:
+                        if frame.index in plan.cuts:
                             gathering = False          # another shot begins: not this picture's light
                         else:
                             exposure[2] = exposure[2] + to_light(frame.y, frame.u, frame.v, info.fmt)
                             exposure[3] += 1
-                    if progress:
-                        progress("render", frame.index + 1, info.frames)
+                    if self.progress:
+                        self.progress("render", frame.index + 1, info.frames)
                 if exposure is not None:
                     finish(exposure)
                 if encoder is not None:
                     encoder, finishing = None, encoder
                     finishing.close()              # waits for the last frames; raises what they raised
-            if writer.frames_written != written:
+            if writer.frames_written != sum(plan.keep):
                 raise RuntimeError("the video changed since it was analysed")
             writer.close()
         except BaseException:
@@ -485,10 +569,163 @@ def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
             raise
         return writer
 
+
+# ------------------------------------------------------------------ in one pass
+
+def _frames_that_wait(info: VideoInfo, settings: VideoSettings) -> int:
+    """How many decoded frames a single pass keeps on the card at once: those of the time
+    their parameters look ahead, and those on their way."""
+    rate = float(info.average_rate or 60)
+    kept = rate if settings.motion_blur or not settings.frame_rate else min(rate, settings.frame_rate)
+    return math.ceil(1.5 * settings.window_s * kept) + MEASURED_TOGETHER + 2 * DEPTH + 8
+
+
+def _frames_there_is_room_for(info: VideoInfo, device) -> int:
+    """How many decoded frames may wait on the card. Counted from what is free now, less
+    what rendering, decoding and encoding take; nothing is left to chance, for a card
+    that is full does not refuse on Windows: it borrows main memory and crawls."""
+    free, _ = torch.cuda.mem_get_info(device)
+    free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    pixels = info.width * info.height
+    working = 1_000_000_000 + 24 * 12 * pixels       # two dozen pictures in 32-bit floating point
+    return int(max(0, 0.9 * free - working) // (3 * pixels))
+
+
+def _measured_on_the_way(src, info: VideoInfo, settings: VideoSettings, device, engine, method: str,
+                         plan: _Plan, analysis: VideoAnalysis, room: int, on_packet, progress, cancelled):
+    """The frames of the source in order, read once, each handed over when the plan has its
+    parameters. Until then they wait on the card: about a second and a half of them."""
+    render_settings, chain = replace(settings.render, method=method), _chain(device, False)
+    coming = WhileTheyCome(settings.window_s)
+    keeping = KeepingOnTheWay(settings.frame_rate, info.average_rate)
+    plan.keep, plan.cuts = keeping.keep, coming.cuts
+    waiting, measured, thumbnails = deque(), [], []
+    blur = bool(settings.motion_blur)
+    looked, light = 0, 0                             # frames looked at for their place in the cadence; planes held
+
+    def settle() -> None:
+        """Bring back what was measured; let go of the frames that will not be written."""
+        nonlocal looked, light
+        params, pictures = _off_gpu_together(measured, thumbnails)
+        first = len(analysis.times) - len(params)
+        for k, (one, picture) in enumerate(zip(params, pictures)):
+            plan.stable.extend(coming.add(one, analysis.times[first + k], picture))
+        measured.clear()
+        thumbnails.clear()
+        for index in range(looked, len(keeping.keep)):
+            if not keeping.keep[index] and not blur:
+                frame = waiting[index - waiting[0].index]
+                frame.y = frame.u = frame.v = None
+                light -= 1
+        looked = len(keeping.keep)
+
+    def due():
+        nonlocal light
+        while waiting and waiting[0].index < min(len(plan.stable), len(keeping.keep)):
+            frame = waiting.popleft()
+            light -= frame.y is not None
+            yield frame
+
+    with _frames(src, device, False, on_packet=on_packet) as frames:
+        for frame in frames:
+            _check(cancelled)
+            measured.append(measure(engine.tone_mapper, engine.loader, engine.processor,
+                                    _to_engine(frame, info, settings, chain), render_settings, release_cache=False))
+            thumbnails.append(thumbnail(frame.y, info.fmt.bit_depth))
+            analysis.times.append(frame.time_s)
+            analysis.pts.append(frame.pts)
+            keeping.add(frame.time_s)
+            waiting.append(frame)
+            light += 1
+            if frame.index == 0 or len(measured) == MEASURED_TOGETHER:
+                settle()                               # (the first one alone: it tells whether this can be done)
+                yield from due()
+                if light > room:
+                    raise _NoRoom(f"{light} frames are waiting, there is room for {room}")
+            if progress and not plan.stable and frame.index % 4 == 0:
+                progress("render", 0, info.frames)     # nothing to show yet: the caller gets its turn all the same
+        if not analysis.times:
+            raise ValueError("the video has no frame")
+        if measured:
+            settle()
+        keeping.close()
+        plan.stable.extend(coming.close())
+        yield from due()
+
+
+def _in_one_pass(src, dst, info: VideoInfo, settings: VideoSettings, size: tuple, device, engine, method: str,
+                 progress, cancelled):
+    """Measure, smooth, render and encode in one reading of the file: (writer, analysis), or
+    None when it takes two. It is the file and the analysis that two passes give."""
+    if torch.device(device).type != "cuda":
+        return None                                    # decoding is a small part of the work there
+    room, needed = _frames_there_is_room_for(info, device), _frames_that_wait(info, settings)
+    if needed > room:
+        logging.info(f"{needed} frames would wait on the graphics card, which has room for {room}: in two passes")
+        return None
+    encode = _Encoding(dst, info, settings, size, device, engine, method, progress, cancelled)
+
+    def run():
+        analysis = VideoAnalysis(src=src, info=info, method=method, params=[], times=[], pts=[], cuts=[],
+                                 key=analysis_key(settings))
+        plan = _Plan(stable=analysis.params, keep=[], cuts=[])
+        writer = encode(lambda on_packet: contextlib.closing(_measured_on_the_way(
+            src, info, settings, device, engine, method, plan, analysis, room, on_packet, progress, cancelled)),
+            plan, bit_rate_budget(info, settings.quality), False)
+        analysis.cuts = list(plan.cuts)
+        return writer, analysis
+
+    done = None
+    try:
+        done = _decoding_again(run)
+    except (NeedsEveryFrame, _NoRoom, torch.OutOfMemoryError) as exc:
+        logging.info(f"{str(exc) or type(exc).__name__}: in two passes")
+    torch.cuda.empty_cache()                           # the frames that waited are gone: give their memory back
+    return done
+
+
+# ------------------------------------------------------------- the two passes' second
+
+def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
+                 progress: Optional[Callable[[str, int, int], None]] = None,
+                 cancelled: Optional[Callable[[], bool]] = None,
+                 engine=None, _checked_size: Optional[tuple] = None,
+                 _started: Optional[float] = None, reference: bool = False,
+                 _first: Optional[VideoWriter] = None) -> VideoReport:
+    """Second pass: render every frame with the analysis' parameters, encode, write.
+
+    The analysis must have been made with the same picture settings (``analysis.matches``);
+    quality, output size and frame rate are free. At a lower frame rate the frames written
+    are the very frames a conversion at the source's rate writes, fewer of them.
+
+    With ``motion_blur``, at a lower frame rate, each of them is rendered from the light of
+    all the frames it stands for, added up as a longer exposure adds it: the scene's linear
+    light is averaged (:func:`exposure_of` says over which frames), then rendered once with
+    the parameters of the frame that is kept.
+
+    ``_first``: the writer of a first attempt that has already been made (in one pass)."""
+    src, dst = analysis.src, os.fspath(dst)
+    started = _started if _started is not None else time.perf_counter()
+    if not analysis.matches(settings):
+        raise ValueError("this analysis was made with other picture settings: analyse again")
+    info = analysis.info
+    size = _checked_size or _check_destination(src, dst, info, settings)
+    engine = engine or make_engine(device)
+    keep = frames_to_keep(analysis.times, settings.frame_rate, info.average_rate)
+    plan = _Plan(stable=analysis.params, keep=keep, cuts=set(analysis.cuts))
+    encode = _Encoding(dst, info, settings, size, device, engine, analysis.method, progress, cancelled, reference)
+    # Dropped frames are only counted, unless their light is wanted. (A frame past the
+    # analysis is looked at: it is an error.)
+    wanted = None if encode.blur or all(keep) else lambda index: index >= len(keep) or keep[index]
+
+    def frames(on_packet):
+        return _frames(src, device, reference, on_packet=on_packet, wanted=wanted)
+
     with torch.inference_mode():
         budget, average, writer = bit_rate_budget(info, settings.quality), False, None
         for attempt in range(SIZE_ATTEMPTS):
-            writer = _decoding_again(lambda: encode_every_frame(budget, average))
+            writer = _first if attempt == 0 and _first is not None else _decoding_again(
+                lambda: encode(frames, plan, budget, average))
             produced = os.path.getsize(dst)
             if produced <= info.size_bytes:
                 break
@@ -507,22 +744,27 @@ def render_video(analysis: VideoAnalysis, dst, settings: VideoSettings, device,
                 f"could not make the result lighter than the source ({info.size_bytes} bytes); "
                 "try a lower quality or a smaller output size")
 
-    return VideoReport(dst=dst, frames=written, method=analysis.method, encoder=writer.encoder_name,
+    return VideoReport(dst=dst, frames=sum(keep), method=analysis.method, encoder=writer.encoder_name,
                        seconds=time.perf_counter() - started, src_bytes=info.size_bytes,
-                       dst_bytes=os.path.getsize(dst), cuts=analysis.cuts, width=size[0], height=size[1])
+                       dst_bytes=os.path.getsize(dst), cuts=analysis.cuts, width=size[0], height=size[1],
+                       analysis=analysis)
 
 
 def convert_video(src, dst, settings: VideoSettings, device,
                   progress: Optional[Callable[[str, int, int], None]] = None,
                   cancelled: Optional[Callable[[], bool]] = None,
-                  engine=None, reference: bool = False) -> VideoReport:
-    """Convert ``src`` (HDR10) to ``dst`` (SDR MP4): analyse, then render. The source is only read.
+                  engine=None, reference: bool = False, one_pass: bool = True) -> VideoReport:
+    """Convert ``src`` (HDR10) to ``dst`` (SDR MP4). The source is only read.
+
+    In one pass when that can be done, in two otherwise (analyse, then render); the file is
+    the same, and so is ``report.analysis``. ``one_pass=False`` asks for two; ``reference``
+    is always two.
 
     ``progress(stage, done, total)`` is called for every frame of every pass
-    (``stage`` is "method", "analyse" or "render"; ``total`` is 0 when the
-    container does not give a frame count). ``cancelled()`` is polled for every
-    frame; when it returns true the conversion stops with :class:`Cancelled`
-    and leaves no file.
+    (``stage`` is "method", "analyse" or "render", the only one when all is done
+    on the way; ``total`` is 0 when the container does not give a frame count).
+    ``cancelled()`` is polled for every frame; when it returns true the conversion
+    stops with :class:`Cancelled` and leaves no file.
     """
     src, dst = os.fspath(src), os.fspath(dst)
     started = time.perf_counter()
@@ -530,6 +772,12 @@ def convert_video(src, dst, settings: VideoSettings, device,
     check_supported(info)
     size = _check_destination(src, dst, info, settings)
     engine = engine or make_engine(device)
-    analysis = analyse_video(src, settings, device, progress, cancelled, engine, info=info, reference=reference)
+    with torch.inference_mode():
+        method = _operator_of(src, info, settings, engine, device, progress, cancelled, reference)
+        done = None
+        if one_pass and not reference:
+            done = _in_one_pass(src, dst, info, settings, size, device, engine, method, progress, cancelled)
+    writer, analysis = done or (None, analyse_video(src, settings, device, progress, cancelled, engine, info=info,
+                                                    reference=reference, _method=method))
     return render_video(analysis, dst, settings, device, progress, cancelled, engine,
-                        _checked_size=size, _started=started, reference=reference)
+                        _checked_size=size, _started=started, reference=reference, _first=writer)

@@ -5,6 +5,7 @@ The safety net of the refactor is a frozen copy of the original monolith
 that oracle, bit for bit, on the JXR captures found in ``samples/``.
 """
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-SAMPLES = sorted((ROOT / "samples").glob("*.jxr"))
+SAMPLES = sorted(Path(os.environ.get("HDR_BLASTER_SAMPLES", ROOT / "samples")).resolve().glob("*.jxr"))
 SAMPLE_IDS = [p.stem[-22:].replace(" ", "_") for p in SAMPLES]
 
 # Every name the original accepts, plus None for the Auto-detect oracle.

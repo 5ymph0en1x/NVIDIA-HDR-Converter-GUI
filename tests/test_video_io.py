@@ -213,7 +213,7 @@ def test_the_graphics_card_decodes_the_same_code_values_as_the_processor(clip, d
 def test_without_a_card_that_decodes_the_processor_does(clip, device, monkeypatch):
     from hdr_blaster.video import reader
 
-    def refuse(stream):
+    def refuse(stream, on_card=False):
         raise OSError("no NVDEC here")
 
     path, _ = clip
@@ -245,8 +245,8 @@ def test_a_card_that_decodes_differently_is_not_used(clip, device, monkeypatch, 
         pytest.skip("no graphics card that decodes this clip")
     real = reader._first_frame
 
-    def one_code_off(path, hardware):
-        frame = real(path, hardware)
+    def one_code_off(path, hardware, on_card=False):
+        frame = real(path, hardware, on_card)
         if hardware:
             y = frame[1].clone()
             y[5, 7] += 1
@@ -259,6 +259,73 @@ def test_a_card_that_decodes_differently_is_not_used(clip, device, monkeypatch, 
         assert reader.hardware_decoding(path) is False
     assert "as the processor does" in caplog.text
     assert len(list(read_frames(path, device))) == 20, "and the file is read all the same"
+
+
+# ------------------------------------------- frames that never leave the graphics card
+
+@pytest.fixture
+def no_detour(monkeypatch):
+    """Frames on their way to main memory are copied to a page-locked buffer: refuse it."""
+    def refused(self, *args, **kwargs):
+        raise AssertionError("a frame was brought back to main memory")
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", refused)
+
+
+@pytest.mark.parametrize("size", [(256, 144), (642, 362), (1280, 720), (1918, 1082)], ids=str)
+def test_frames_decoded_by_the_card_stay_on_it_with_the_processors_code_values(size, device, tmp_path, no_detour):
+    """Every frame of clips longer than the decoder has surfaces: one that was reused before
+    its frame was read would show. Odd sizes: the card pads its rows."""
+    from hdr_blaster.video import reader
+
+    path = tmp_path / "clip.mp4"
+    clips.make_clip(path, frames=45, size=size)
+    if device.type != "cuda" or not reader.hardware_decoding(path):
+        pytest.skip("no graphics card that decodes this clip")
+    assert reader.frames_stay_on_card(path)
+    fast = list(read_frames(path, device))
+    plain = [(f.index, f.pts, f.time_s, f.y, f.u, f.v) for f in read_frames(path, torch.device("cpu"), hardware=False)]
+    assert len(fast) == len(plain) == 45
+    for a, (index, pts, time_s, y, u, v) in zip(fast, plain):
+        assert (a.index, a.pts, a.time_s) == (index, pts, time_s)
+        for one, other in ((a.y, y), (a.u, u), (a.v, v)):
+            assert one.device.type == "cuda" and one.dtype == other.dtype and torch.equal(one.cpu(), other)
+
+
+@pytest.mark.parametrize("fault", ["one code off", "refused"])
+def test_a_card_whose_frames_cannot_be_read_in_place_still_decodes(fault, clip, device, monkeypatch, caplog):
+    """The frames then go through main memory, as they did before."""
+    import logging
+
+    from hdr_blaster.video import reader
+
+    path, _ = clip
+    if device.type != "cuda" or not reader.hardware_decoding(path):
+        pytest.skip("no graphics card that decodes this clip")
+    real_open, real_first = reader._open_hardware, reader._first_frame
+
+    def opened(stream, on_card=False):
+        if on_card and fault == "refused":
+            raise NotImplementedError("no frames on the card here")
+        return real_open(stream, on_card)
+
+    def first(path, hardware, on_card=False):
+        frame = real_first(path, hardware, on_card)
+        if on_card:
+            frame[1][3, 4] += 1
+        return frame
+
+    monkeypatch.setattr(reader, "_hardware_checked", {})
+    monkeypatch.setattr(reader, "_open_hardware", opened)
+    monkeypatch.setattr(reader, "_first_frame", first)
+    with caplog.at_level(logging.INFO):
+        assert reader.hardware_decoding(path) is True
+        assert reader.frames_stay_on_card(path) is False
+        fast = list(read_frames(path, device))
+    assert "the graphics card (NVDEC)" in caplog.text
+    plain = list(read_frames(path, device, hardware=False))
+    assert len(fast) == len(plain) == 20
+    assert all(torch.equal(a.y, b.y) and torch.equal(a.u, b.u) and torch.equal(a.v, b.v) for a, b in zip(fast, plain))
 
 
 def test_frames_that_are_not_wanted_are_counted_but_not_carried(clip, device):

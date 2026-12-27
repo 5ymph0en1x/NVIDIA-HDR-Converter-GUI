@@ -24,11 +24,14 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = []
 binaries = []
-hiddenimports = ["imagecodecs._imagecodecs", "tifffile"]
+# imagecodecs loads its extensions lazily. JXR decoding and TIFF LZW use these
+# modules alone. Collecting every codec also pulls in unused, vendor-only DLLs.
+hiddenimports = ["imagecodecs._imagecodecs", "imagecodecs._shared_cython",
+                 "imagecodecs._shared", "imagecodecs._jpegxr", "imagecodecs._imcd", "tifffile"]
 
 # Packages with data files / native extensions PyInstaller's static analysis
 # does not fully capture on its own.
-for _pkg in ("imagecodecs", "tifffile", "av"):
+for _pkg in ("tifffile", "av"):
     _d, _b, _h = collect_all(_pkg)
     datas += _d
     binaries += _b
@@ -83,8 +86,7 @@ _DROP = {
 _before = len(a.binaries)
 a.binaries = [b for b in a.binaries
               if os.path.basename(b[0]).lower() not in _DROP]
-print(f"[NHC.spec] dropped {_before - len(a.binaries)} unused CUDA DLLs "
-      f"(~336 MB) from the bundle")
+print(f"[NHC.spec] dropped {_before - len(a.binaries)} unused CUDA DLLs")
 
 pyz = PYZ(a.pure)
 

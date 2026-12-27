@@ -130,9 +130,22 @@ def faithful_highlights(x: torch.Tensor, peak: torch.Tensor) -> torch.Tensor:
     the other two. This preserves the RGB hue of a glow and leaves a neon's dark
     channel alone. Peak is the only scene statistic, including on video.
     """
-    high, low = x.amax(dim=1, keepdim=True), x.amin(dim=1, keepdim=True)
+    # Keep log2/exp2 on the original plane. Splitting it changes which values run through
+    # scalar vs vector math on CPU, enough to flip the last bit on some frame sizes.
+    high = x.amax(dim=1, keepdim=True)
     mapped_high = log_shoulder(high, peak, 0.5)
+    if (x.device.type == "cpu" and x.ndim == 4 and x.shape[-2] > 128 and not torch.is_grad_enabled()
+            and peak.numel() in (1, x.shape[0])):
+        result = torch.empty_like(x)
+        for start in range(0, x.shape[-2], 128):
+            rows = slice(start, start + 128)
+            result[:, :, rows] = _map_highlights(x[:, :, rows], peak, high[:, :, rows], mapped_high[:, :, rows])
+        return result
+    return _map_highlights(x, peak, high, mapped_high)
 
+
+def _map_highlights(x, peak, high, mapped_high):
+    low = x.amin(dim=1, keepdim=True)
     room = (mapped_high - 0.5).clamp_min(0.0)
     excess = (low - 0.5).clamp_min(0.0)
     # The transition occupies a quarter of the available room. Choose the final slope so
@@ -192,6 +205,21 @@ def brightest(x: torch.Tensor) -> torch.Tensor:
     return x.amax(dim=1, keepdim=True)
 
 
+PEAK_RANK = 0.9999
+
+
+def _quantile_from_the_top(rows: torch.Tensor, q: float) -> torch.Tensor:
+    """``torch.quantile`` of each row, to the last bit, for a rank close to the end. The
+    quantile sorts every sample to read two of them: on the processor that was most of an
+    analysis. The few that rank above are enough. (The card sorts as fast as it selects.)"""
+    last = rows.shape[1] - 1
+    rank = torch.tensor(q, dtype=rows.dtype, device=rows.device) * last    # rounded as the quantile rounds it
+    below, above = int(rank.floor()), int(rank.ceil())
+    kept = torch.topk(rows, last - below + 1, dim=1).values                # from the greatest down, NaN first
+    found = torch.lerp(kept[:, last - below], kept[:, last - above], rank - below)
+    return torch.where(kept[:, 0].isnan(), kept[:, 0], found)
+
+
 def scene_peak(x: torch.Tensor) -> torch.Tensor:
     """Where the roll-off ends: the level only one pixel in ten thousand exceeds. The true
     maximum belongs to a stray pixel as often as to the picture (the chroma of a 4:2:0
@@ -200,7 +228,8 @@ def scene_peak(x: torch.Tensor) -> torch.Tensor:
     single picture, (B, 1, 1, 1) for a batch."""
     top = brightest(x).flatten(1).float()
     step = max(1, top.shape[1] // 2_000_000)
-    peak = torch.quantile(top[:, ::step], 0.9999, dim=1)
+    top = top[:, ::step]
+    peak = torch.quantile(top, PEAK_RANK, dim=1) if top.is_cuda else _quantile_from_the_top(top, PEAK_RANK)
     return peak.reshape(()) if x.shape[0] == 1 else peak.view(-1, 1, 1, 1)
 
 

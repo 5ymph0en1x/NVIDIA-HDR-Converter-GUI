@@ -14,12 +14,18 @@ Each recorded key follows one rule, by nature:
 ``lower``       minima used to normalise: the mirror image
 ``vote``        yes/no branch choices: majority over the shot
 
-Smoothing has no lag (both passes exist, so the future is known) and works in
-seconds, because recordings have an irregular frame rate.
+Smoothing has no lag (the future is known) and works in seconds, because recordings
+have an irregular frame rate.
+
+The future a frame needs is short: a second and a half. :class:`WhileTheyCome` gives the
+same parameters, to the last bit, while the frames are still being measured, for a
+conversion that reads its file once. :func:`detect_cuts` and :func:`stabilise`, which take
+the whole recording, say what these parameters are and remain the reference.
 """
 import re
 from bisect import bisect_left, bisect_right
-from typing import Dict, List, Sequence
+from collections import deque
+from typing import Callable, Dict, List, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -53,14 +59,37 @@ def documented_keys() -> set:
     return set(re.findall(r"``([a-z0-9_]+\.[a-z0-9_.]+)``", _params_module.__doc__))
 
 
-def frame_signature(y: torch.Tensor, bit_depth: int = 10) -> torch.Tensor:
-    """A tiny luma thumbnail of a frame, on the CPU, in PQ code value 0..1.
+def thumbnail(y: torch.Tensor, bit_depth: int = 10) -> torch.Tensor:
+    """A tiny luma thumbnail of a frame, where the frame is, in PQ code value 0..1.
 
     PQ is close to perceptually uniform, so plain differences of code values are a
     fair measure of how much the picture changed.
     """
     plane = y.to(torch.float32)[None, None] / float((1 << bit_depth) - 1)
-    return F.adaptive_avg_pool2d(plane, SIGNATURE_SIZE).flatten().cpu()
+    return F.adaptive_avg_pool2d(plane, SIGNATURE_SIZE).flatten()
+
+
+def frame_signature(y: torch.Tensor, bit_depth: int = 10) -> torch.Tensor:
+    """The :func:`thumbnail` of a frame, on the CPU: what :func:`detect_cuts` compares."""
+    return thumbnail(y, bit_depth).cpu()
+
+
+def _is_cut(i: int, change: Sequence[float], cuts: List[int], pictures: Callable[[int, int], torch.Tensor],
+            threshold: float, ratio: float) -> bool:
+    """Whether a shot begins at frame ``i``, the ones before it being known: the rule of
+    :func:`detect_cuts`. ``pictures(a, b)``: the thumbnails of the frames a to b."""
+    value = change[i]
+    if value <= threshold:
+        return False
+    recent = [change[j] for j in range(max(1, i - 10), i) if j not in cuts]
+    usual = sorted(recent)[len(recent) // 2] if recent else 0.0
+    if value <= ratio * usual:
+        return False
+    # The typical look on each side: an element-wise median over an even number of
+    # frames ignores a single flash and sees a strobe as the same on both sides.
+    before = pictures(max(cuts[-1], i - _LOOK_FRAMES), i).median(dim=0).values
+    after = pictures(i, i + _LOOK_FRAMES).median(dim=0).values
+    return float((after - before).abs().mean()) > threshold
 
 
 def detect_cuts(signatures: torch.Tensor, threshold: float = CUT_THRESHOLD,
@@ -83,18 +112,7 @@ def detect_cuts(signatures: torch.Tensor, threshold: float = CUT_THRESHOLD,
     change = [0.0] + (signatures[1:] - signatures[:-1]).abs().mean(dim=1).tolist()
     cuts = [0]
     for i in range(1, count):
-        value = change[i]
-        if value <= threshold:
-            continue
-        recent = [change[j] for j in range(max(1, i - 10), i) if j not in cuts]
-        usual = sorted(recent)[len(recent) // 2] if recent else 0.0
-        if value <= ratio * usual:
-            continue
-        # The typical look on each side: an element-wise median over an even number of
-        # frames ignores a single flash and sees a strobe as the same on both sides.
-        before = signatures[max(cuts[-1], i - _LOOK_FRAMES):i].median(dim=0).values
-        after = signatures[i:i + _LOOK_FRAMES].median(dim=0).values
-        if float((after - before).abs().mean()) > threshold:
+        if _is_cut(i, change, cuts, lambda a, b: signatures[a:b], threshold, ratio):
             cuts.append(i)
     return cuts
 
@@ -244,3 +262,207 @@ def stabilise(params: Sequence[RenderParams], times_s: Sequence[float], cuts: Se
             for offset, value in enumerate(smoothed):
                 out[start + offset][key] = value
     return [RenderParams(method=method, stats=stats, frozen=True) for stats in out]
+
+
+# ------------------------------------------------------------- while the frames come
+
+class NeedsEveryFrame(Exception):
+    """These measurements can only be smoothed once every frame has been measured."""
+
+
+class _Rows:
+    """Values of one shape in a row, numbered from 0, of which the first ones can be let go."""
+
+    def __init__(self, like: torch.Tensor):
+        self._data = torch.empty((512,) + tuple(like.shape), dtype=torch.float64)
+        self._first = self._needed = self._count = 0        # the numbers of the first held, first needed, next one
+
+    def append(self, value: torch.Tensor) -> None:
+        if self._count - self._first == len(self._data):
+            kept = self._data[self._needed - self._first:]
+            data = torch.empty((max(512, 2 * len(kept)),) + tuple(kept.shape[1:]), dtype=torch.float64)
+            data[:len(kept)] = kept
+            self._data, self._first = data, self._needed
+        self._data[self._count - self._first] = value
+        self._count += 1
+
+    def __getitem__(self, i: int) -> torch.Tensor:
+        return self._data[(self._count + i if i < 0 else i) - self._first]
+
+    def between(self, lo: int, hi: int) -> torch.Tensor:
+        return self._data[lo - self._first:hi - self._first]
+
+    def forget(self, before: int) -> None:
+        self._needed = max(self._needed, before)
+
+
+class _Value:
+    """One recorded key over a shot in progress. It follows :func:`_stabilise_key` operation
+    by operation: a sum of floating-point numbers depends on the order they are added in,
+    so the sums run from the start of the shot here too."""
+
+    def __init__(self, policy: str, first: torch.Tensor):
+        self.policy, self.like = policy, first
+        self.extreme = policy in ("upper", "lower")
+        self.large = policy == "level" and first.numel() > _LARGE_VALUE
+        if self.large:                                      # as _running_mean
+            self.samples = []
+            self.total = torch.zeros_like(first, dtype=torch.float64, device="cpu")
+            self.lo = self.hi = 0
+        else:                                               # as _box_mean
+            zero = torch.zeros_like(first, dtype=torch.float64, device="cpu")
+            self.values = _Rows(zero) if self.extreme else None
+            self.sums = _Rows(zero)
+            self.sums.append(zero)
+
+    def add(self, sample: torch.Tensor) -> None:
+        if self.large:
+            self.samples.append(sample.detach())
+            return
+        value = sample.detach().to("cpu", torch.float64)
+        if self.extreme:
+            self.values.append(value)
+        else:
+            self._sum(torch.log(value.clamp(min=_LOG_FLOOR)) if self.policy == "log_level" else value)
+
+    def _sum(self, value: torch.Tensor) -> None:
+        self.sums.append(self.sums[-1] + value)
+
+    def envelope(self, lo: int, hi: int) -> None:
+        """The extreme of the next window, once its last sample is there."""
+        if self.extreme:
+            reduce = torch.amax if self.policy == "upper" else torch.amin
+            found = reduce(self.values.between(lo, hi), dim=0)
+            if torch.isinf(found).any():
+                raise NeedsEveryFrame("an infinite value is replaced by the extreme of the whole shot")
+            self._sum(found)
+
+    def smooth(self, inner, outer) -> torch.Tensor:
+        """The value of the next frame, given its half window and its window."""
+        if self.large:
+            while self.hi < outer[1]:
+                self.total += self.samples[self.hi].to("cpu", torch.float64)
+                self.hi += 1
+            while self.lo < outer[0]:
+                self.total -= self.samples[self.lo].to("cpu", torch.float64)
+                self.samples[self.lo] = None
+                self.lo += 1
+            return (self.total / (self.hi - self.lo)).to(self.like.device, self.like.dtype)
+        lo, hi = inner if self.extreme else outer
+        mean = (self.sums[hi] - self.sums[lo]) / torch.tensor(float(hi - lo), dtype=torch.float64)
+        if self.policy == "log_level":
+            mean = torch.exp(mean)
+        self.sums.forget(outer[0])
+        if self.extreme:
+            self.values.forget(outer[0])
+        return mean.to(self.like.device, self.like.dtype)
+
+
+class _Shot:
+    """A shot in progress: its frames go in, their smoothed parameters come out in order."""
+
+    def __init__(self, window_s: float):
+        self.window_s = window_s
+        self.times: List[float] = []
+        self.values: Dict[str, _Value] = {}
+        self.enveloped = self.settled = 0
+
+    def _around(self, i: int, half_width: float):
+        t = self.times[i]
+        return bisect_left(self.times, t - half_width), bisect_right(self.times, t + half_width)
+
+    def add(self, params: RenderParams, time_s: float) -> None:
+        if not self.times:
+            self.values = {key: _Value(KEY_POLICY[key], sample) for key, sample in params.stats.items()}
+        for key, value in self.values.items():
+            value.add(params.stats[key])
+        self.times.append(time_s)
+
+    def settle(self, method: str, ended: bool = False) -> List[RenderParams]:
+        """The parameters no later frame can change any more: a window is complete once a
+        frame past its end is there, or the shot has ended."""
+        times, out = self.times, []
+        last = times[-1]
+        while self.enveloped < len(times) and (ended or times[self.enveloped] + self.window_s < last):
+            window = self._around(self.enveloped, self.window_s)
+            for value in self.values.values():
+                value.envelope(*window)
+            self.enveloped += 1
+        while self.settled < len(times) and (ended or times[self.settled] + self.window_s < last):
+            inner = self._around(self.settled, self.window_s / 2.0)
+            if inner[1] > self.enveloped:
+                break
+            outer = self._around(self.settled, self.window_s)
+            out.append(RenderParams(method=method, frozen=True, stats={
+                key: value.smooth(inner, outer) for key, value in self.values.items()}))
+            self.settled += 1
+        return out
+
+
+class WhileTheyCome:
+    """:func:`detect_cuts` and :func:`stabilise` for frames that are still being measured.
+
+    :meth:`add` takes one more frame and returns the parameters that settles: those of the
+    frames a second and a half before it, that nothing to come can change (one and a half
+    times ``window_s``, and the few frames that tell a cut from a flash). :meth:`close`
+    returns the last ones. They are the bits the two functions give for the whole
+    recording; :attr:`cuts` holds the shots found so far. ``len()``: the frames settled.
+
+    Raises :class:`NeedsEveryFrame` for what cannot be known on the way: a vote is counted
+    over the whole shot, a value some frames did not record comes from the nearest that did."""
+
+    def __init__(self, window_s: float = 1.0):
+        self.cuts: List[int] = []
+        self._window_s = window_s
+        self._method = self._keys = self._shot = self._last = None
+        self._change = [0.0]
+        self._thumbnails: list = []                 # let go (None) once no cut can depend on them
+        self._undecided = deque()                   # frames of which it is not known yet whether they begin a shot
+        self._settled = 0
+
+    def __len__(self) -> int:
+        return self._settled
+
+    def _accept(self, params: RenderParams, time_s: float) -> None:
+        if self._keys is None:
+            self._method, self._keys = params.method, set(params.stats)
+            for key in params.stats:
+                if key not in KEY_POLICY:
+                    raise KeyError(f"no temporal rule for render parameter '{key}': add it to KEY_POLICY")
+                if KEY_POLICY[key] == "vote":
+                    raise NeedsEveryFrame(f"'{key}' is voted over a whole shot")
+        elif params.method != self._method:
+            raise ValueError(f"a video is rendered with one operator, got {sorted({params.method, self._method})}")
+        elif set(params.stats) != self._keys:
+            raise NeedsEveryFrame("some values were not recorded by every frame")
+        elif time_s < self._last:
+            raise NeedsEveryFrame("the timestamps do not follow each other")
+        self._last = time_s
+
+    def add(self, params: RenderParams, time_s: float, signature: torch.Tensor) -> List[RenderParams]:
+        self._accept(params, time_s)
+        if self._thumbnails:
+            self._change.append(float((signature - self._thumbnails[-1]).abs()[None].mean(dim=1)))
+        self._thumbnails.append(signature)
+        self._undecided.append((params, time_s))
+        return self._advance(len(self._thumbnails) - _LOOK_FRAMES + 1)
+
+    def close(self) -> List[RenderParams]:
+        return self._advance(len(self._thumbnails), ended=True)
+
+    def _advance(self, decidable: int, ended: bool = False) -> List[RenderParams]:
+        out = []
+        for i in range(len(self._thumbnails) - len(self._undecided), decidable):
+            if i == 0 or _is_cut(i, self._change, self.cuts, lambda a, b: torch.stack(self._thumbnails[a:b]),
+                                 CUT_THRESHOLD, CUT_RATIO):
+                if self._shot is not None:
+                    out += self._shot.settle(self._method, ended=True)
+                self._shot = _Shot(self._window_s)
+                self.cuts.append(i)
+            self._shot.add(*self._undecided.popleft())
+            if i >= _LOOK_FRAMES:
+                self._thumbnails[i - _LOOK_FRAMES] = None
+        if self._shot is not None:
+            out += self._shot.settle(self._method, ended)
+        self._settled += len(out)
+        return out

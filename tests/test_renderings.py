@@ -20,6 +20,7 @@ import torch
 
 from conftest import SAMPLES
 from hdr_blaster import preview
+from hdr_blaster.engine import renderings as R
 from hdr_blaster.engine.colour import _srgb_decode
 from hdr_blaster.engine.constants import ENGINE_UNIT_NITS, SUPPORTED_TONE_MAPS
 from hdr_blaster.engine.params import MissingRenderParam, RenderParams
@@ -268,3 +269,51 @@ def test_old_names_still_render(engine, device):
         a, used = show(engine, linear, old)
         b, _ = show(engine, linear, new)
         assert torch.equal(a, b) and used.method == new
+
+
+# ------------------------------------------------------------------ the peak on the processor
+
+def _whole_sort_peak(scene):
+    """The peak as it is defined: the quantile of the brightest channel, read from a full sort."""
+    top = scene.amax(dim=1).flatten(1).float()
+    step = max(1, top.shape[1] // 2_000_000)
+    return torch.quantile(top[:, ::step], 0.9999, dim=1)
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 2), (3, 7), (100, 100), (101, 99), (768, 1024), (1440, 2560)], ids=str)
+@pytest.mark.parametrize("scene", ["noise", "flat", "few levels", "negative", "a spot"])
+def test_the_processor_finds_the_same_peak_without_sorting_the_picture(shape, scene):
+    """Bit for bit: a video replays this number, so the last digit reaches the file."""
+    draw = torch.Generator().manual_seed(7)
+    x = torch.rand((1, 3) + shape, generator=draw)
+    x = {"noise": lambda: x ** 4 * 12.0, "flat": lambda: torch.full_like(x, 0.37),
+         "few levels": lambda: (x * 5).floor() / 5, "negative": lambda: x - 2.0,
+         "a spot": lambda: torch.where(x > 0.99995, 80.0, x * 0.01)}[scene]()
+    assert torch.equal(R.scene_peak(x).reshape(1), _whole_sort_peak(x))
+
+
+def test_the_processors_peak_keeps_one_value_per_picture_and_reports_a_broken_one():
+    batch = torch.rand((3, 3, 90, 120), generator=torch.Generator().manual_seed(1)) * torch.tensor([1.0, 5.0, 9.0]).view(3, 1, 1, 1)
+    peaks = R.scene_peak(batch)
+    assert peaks.shape == (3, 1, 1, 1)
+    assert torch.equal(peaks.flatten(), _whole_sort_peak(batch))
+
+    batch[1, 0, 4, 4] = float("nan")
+    assert R.scene_peak(batch).flatten().isnan().tolist() == [False, True, False], "as the quantile does"
+
+
+def test_the_processors_peak_is_much_faster_than_a_sort():
+    """Sorting 1.8 million samples to read one of them took most of an analysis without a card."""
+    import time
+
+    x = torch.rand((1, 3, 1440, 2560), generator=torch.Generator().manual_seed(3))
+
+    def best(work):
+        times = []
+        for _ in range(5):
+            start = time.perf_counter()
+            work()
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    assert best(lambda: R.scene_peak(x)) < best(lambda: _whole_sort_peak(x)) / 2

@@ -1,12 +1,70 @@
-# Building HDR Blaster — standalone folder with bundled CUDA
+# Building the Windows portables
 
 HDR Blaster ships as a **self-contained folder**: `HDR_Blaster.exe` (the Qt window, photos and
-videos) and, next to it, `_internal`, the libraries it loads. The end user needs **no Python,
-no CUDA Toolkit, no PyTorch install** — only a recent **NVIDIA driver** (the driver provides
-`nvcuda.dll`; everything else is bundled). The folder is published as one zip: unzip it
-anywhere, start `HDR_Blaster.exe`. The two must stay together.
+videos) and, next to it, `_internal`, the libraries it loads. Both editions bundle Python,
+PyTorch, Qt, the colour models and FFmpeg. The CUDA edition uses the NVIDIA driver.
+The CPU edition uses software decoding and libx264. Keep the executable and its folder together.
 
-## Build
+### Measured downloads for 3.3.0
+
+| Archive | ZIP | Extracted files |
+|---|---:|---:|
+| `HDR_Blaster_v3.3.0-cpu-portable.zip` | 224.2 MB | 590.7 MB |
+| `HDR_Blaster_v3.3.0-portable.zip` | 1,759.1 MB | 2,634.1 MB |
+
+These are decimal MB from the Windows builds of 2026-12-27. The CPU download is 87.3% smaller
+than the CUDA download.
+
+## Build and verify a release
+
+Use the project's CUDA environment for the accelerated ZIP. Create a separate environment for
+the CPU edition so that the installed Torch binaries always match the archive. From the project
+root on Windows with Python 3.14 and uv installed, run the commands for the desired edition.
+
+```powershell
+# CUDA
+uv sync --frozen
+.venv\Scripts\python.exe tools\build_portable.py cuda
+
+# CPU
+uv venv --python 3.14 build\cpu-env
+uv pip install --python build\cpu-env\Scripts\python.exe --no-deps --index-url https://download.pytorch.org/whl/cpu torch==2.11.0+cpu
+uv pip install --python build\cpu-env\Scripts\python.exe -r requirements.txt pyinstaller pytest psutil
+uv pip check --python build\cpu-env\Scripts\python.exe
+build\cpu-env\Scripts\python.exe tools\build_portable.py cpu
+```
+
+Each invocation builds with only the Windows directories on PATH: PyInstaller takes the
+Visual C++ runtime (`msvcp140.dll`, `vcruntime140.dll`) from the first folder there that has
+one, and a Java installed on the machine once gave 14.40 to a PyTorch linked with 14.42 and a
+Qt that ships 14.44. It builds in a fresh staging directory, checks the Torch DLLs, then verifies
+the archive's CRCs before replacing the ZIP in `dist`. The CPU folder has its own name,
+`HDR_Blaster_CPU`, so both editions can be unpacked in one place.
+The only native imagecodecs extensions needed are the JPEG XR decoder, the TIFF LZW codec
+and their shared support. Test both formats whenever changing the PyInstaller spec.
+
+```powershell
+.venv\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.3.0-portable.zip samples\shot.jxr
+build\cpu-env\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.3.0-cpu-portable.zip samples\shot.jxr
+```
+
+Use a real capture in place of `shot.jxr`. The check extracts a local build in a temporary
+directory, restricts PATH to Windows, compares the Sharing JPEG byte for byte with an explicit
+203-nit export, reads the 16-bit TIFF and checks a generated HDR10 clip for H.264, timestamps
+and audio payload size. For the CPU package it limits the process to four logical processors,
+hides CUDA devices and requires software encoding.
+
+The CPU path queues at most two frames per input and output stage. Faithful uses the whole
+frame for peak measurement and the logarithmic curve, then processes 128 rows of colour at
+a time. On a synthetic 3840 × 2160 float RGB image with four logical processors, the measured
+peak working set for the highlight operation including the Python runtime went from 1,106 MB
+to 648 MB. This is a measurement of that operation in isolation.
+
+To repeat the measurement, run `build\cpu-env\Scripts\python.exe tools\measure_cpu.py`.
+It starts each path in a fresh process, measures its peak working set and compares the SHA-256
+hashes of the float32 output pixels before quantisation. Peak memory depends on the system.
+
+## Build an unpacked development folder
 
 ```powershell
 # one-off: the build tools (the venv is uv-managed and has no pip)
@@ -139,12 +197,22 @@ the plain stages are used and the log says so: slower, the same pictures.
 
 With NVENC a video is encoded in segments of 250 pictures by two encoders taking turns
 (`hdr_blaster/video/writer.py`): on a card with two encoder chips both work, and the file is
-the same whether they do or not. When fewer frames are written than read (a lower frame
+the same whether they do or not. When one frame in three is written, or fewer (a lower frame
 rate), the pictures are handed to the encoder on the card, through PyTorch's own context
 of the card (`VideoFrame.from_dlpack`); the encoder gives the same packets as through main
 memory, which is checked on each machine, for each size, before it is relied on. Only
 sizes whose width is a multiple of 32 and height a multiple of 8 go that way: the encoder
 misreads unaligned card memory and can leave the card in error for the whole program.
+
+## One reading of the file, or two
+
+On a card a video is decoded once: its frames stay in the card's memory while the ones that
+follow are measured (`hdr_blaster/video/job.py`, `_in_one_pass`), a second and a half of
+them. At 1440p and 120 frames a second that takes 2 GB more than two passes. It goes back to
+two passes, which write the same file, when the card has not that much free, when it runs
+out on the way, and for Adaptive; the log says "in two passes" and why. Decoded frames reach
+PyTorch without leaving the card when the first one has the values the processor gives,
+which is checked for each file.
 
 ## Bundled assets
 
@@ -158,19 +226,19 @@ by `tools\make_icon.py`). The heavy `training\datasets\` and
 `--noconsole` (redirecting to `nhc_console.log` next to the exe) and makes the bundled
 `torch\lib` discoverable.
 
-## Sizes
+## Earlier CUDA size measurements (November 2026)
 
 | | |
 |---|---|
 | `torch\lib` CUDA DLLs, naïve | ~2.56 GB |
 | dropped (verified unused) | ~336 MB |
 | **`dist\HDR_Blaster`** (folder, GPU) | **2.68 GB** |
-| **`dist\HDR_Blaster.zip`**, the file to publish | **1.78 GB** |
+| **`dist\HDR_Blaster.zip`** | **1.78 GB** |
 | `HDR_Blaster.exe` as one file (`HDR_BLASTER_ONEFILE=1`) | ~1.77 GB |
 | the one-file build *without* the trim (est.) | ~2.06 GB → **‑22 %** |
 
 The trim was verified on Python 3.14.2 / torch 2.11.0+cu130 / RTX 4090, **with the CUDA
 Toolkit scrubbed from the environment** (clean end-user machine simulation), on the one-file
 build of 2026-11-25: it self-tests green (`--selftest` converts a JXR on CUDA) and the windowed
-GUI initializes on CUDA and reaches its main event loop. The folder build holds the same
-libraries; that scrubbed-environment check has not been run again on it.
+GUI initializes on CUDA and reaches its main event loop. For 3.3.0, `tests/check_portable.py`
+also exercised the extracted folder builds with only Windows directories on PATH.

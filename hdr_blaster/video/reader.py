@@ -3,6 +3,9 @@
 Frames are decoded by the graphics card when it can (NVDEC: several times faster than the
 processor on AV1 and HEVC) and by the processor otherwise. Both give the same code values:
 decoding these formats is exact by specification, and the tests compare the two.
+
+A frame decoded by the card stays on it: the pass reads it where the decoder put it. The
+trip to main memory and back took more than twice as long as decoding.
 """
 import logging
 import os
@@ -13,6 +16,7 @@ from typing import Callable, Iterator, Optional
 import av
 import numpy as np
 import torch
+from av.codec.hwaccel import HWAccel
 
 from .colour import FrameFormat
 
@@ -139,16 +143,28 @@ def check_supported(info: VideoInfo) -> None:
 # FFmpeg's NVDEC decoders, by the name of the decoder a stream opens with by default.
 _NVDEC = {"av1": "av1_cuvid", "libdav1d": "av1_cuvid", "libaom-av1": "av1_cuvid", "hevc": "hevc_cuvid"}
 _SOFTWARE_THREADS = 32             # FFmpeg's own default leaves a third of the speed unused
-_hardware_checked = {}             # (decoder, width, height, pixel format) -> does NVDEC decode it?
+_ON_CARD, _THROUGH_MEMORY = "frames left on the card", "frames through main memory"
+_hardware_checked = {}             # (decoder, width, height, pixel format) -> how NVDEC decodes it; False: it does not
 
 
-def _open_hardware(stream):
-    """An opened NVDEC decoder for this stream, fed with its packets by hand; None when
-    FFmpeg has none for the format."""
+def _open_hardware(stream, on_card: bool = False):
+    """An NVDEC decoder for this stream, fed with its packets by hand; None when FFmpeg has
+    none for the format. ``on_card``: its frames stay in the card's memory
+    (:func:`_planes_on_card` reads them), instead of being copied to main memory."""
     source = stream.codec_context
     name = _NVDEC.get(source.name)
     if name is None or name not in av.codecs_available:
         return None
+    if on_card:
+        # FFmpeg then works in PyTorch's own context, the current one of a thread that has
+        # used the card. (PyAV asks for the primary context by name otherwise, which FFmpeg
+        # refuses once PyTorch has set it up its own way.)
+        torch.zeros(1, device="cuda")
+        decoder = av.CodecContext.create(name, "r", hwaccel=HWAccel(
+            "cuda", is_hw_owned=True, options={"current_ctx": "1", "primary_ctx": "0"}))
+        if source.extradata:
+            decoder.extradata = source.extradata
+        return decoder                                # it opens on its first packet
     decoder = av.CodecContext.create(name, "r")
     if source.extradata:
         decoder.extradata = source.extradata
@@ -162,46 +178,79 @@ def _kind(stream) -> tuple:
     return source.name, source.width, source.height, source.pix_fmt
 
 
-def _first_frame(path, hardware: bool):
+def _first_frame(path, hardware: bool, on_card: bool = False):
     """(timestamp, y, u, v) of the first frame shown, in main memory; None when the
     graphics card has no decoder for the format."""
     with av.open(path) as container:
         stream = container.streams.video[0]
-        decoder = _open_hardware(stream) if hardware else None
+        decoder = _open_hardware(stream, on_card) if hardware else None
         if hardware and decoder is None:
             return None
         for packet in container.demux(stream):
             for frame in (decoder.decode(packet) if hardware else packet.decode()):
+                if on_card:
+                    return (frame.pts,) + tuple(plane.cpu() for plane in _planes_on_card(frame))
                 return (frame.pts,) + tuple(_Planes(frame.height, frame.width, "cpu")(frame))
     raise ValueError("no frame")
 
 
-def hardware_decoding(path) -> bool:
-    """True when the graphics card decodes this file, and decodes it as the processor does.
+def _how_the_card_decodes(path):
+    """``_ON_CARD``, ``_THROUGH_MEMORY`` or False: the best way the card has of decoding this
+    file as the processor does.
 
     Tried for real, once per kind of stream: the first frame is decoded both ways and must
     come out with the same timestamp and the same code values. No NVIDIA card, an old
-    driver, a format the card does not know or reads differently all end here, and the
-    processor decodes instead."""
+    driver, a format the card does not know or reads differently all end at False."""
     path = os.fspath(path)
     with av.open(path) as container:
         key = _kind(container.streams.video[0])
     if key not in _hardware_checked:
-        try:
-            fast = _first_frame(path, hardware=True)
-            usable = fast is not None
-            if usable:
-                plain = _first_frame(path, hardware=False)
-                usable = fast[0] == plain[0] and fast[0] is not None and all(
-                    a.shape == b.shape and torch.equal(a, b) for a, b in zip(fast[1:], plain[1:]))
-                if not usable:
-                    logging.warning(f"NVDEC does not decode {key[0]} {key[1]}x{key[2]} as the processor does; "
-                                    "decoding on the processor")
-        except Exception as exc:
-            usable = False
-            logging.info(f"NVDEC not available for {key[0]}, decoding on the processor: {exc}")
-        _hardware_checked[key] = usable
+        found, plain = False, None
+        for way in (_ON_CARD, _THROUGH_MEMORY):
+            try:
+                fast = _first_frame(path, True, way == _ON_CARD)
+                if fast is None:
+                    break
+                plain = plain or _first_frame(path, False)
+                if fast[0] == plain[0] and fast[0] is not None and all(
+                        a.shape == b.shape and torch.equal(a, b) for a, b in zip(fast[1:], plain[1:])):
+                    found = way
+                    break
+                logging.warning(f"NVDEC ({way}) does not decode {key[0]} {key[1]}x{key[2]} as the processor does")
+            except Exception as exc:
+                logging.info(f"NVDEC ({way}) not available for {key[0]}: {exc}")
+        _hardware_checked[key] = found
     return _hardware_checked[key]
+
+
+def hardware_decoding(path) -> bool:
+    """True when the graphics card decodes this file, and decodes it as the processor does."""
+    return bool(_how_the_card_decodes(path))
+
+
+def frames_stay_on_card(path) -> bool:
+    """True when, besides, a frame it decoded can be read where the card put it."""
+    return _how_the_card_decodes(path) == _ON_CARD
+
+
+def _ten_bits(stored: torch.Tensor) -> torch.Tensor:
+    """P010 samples: ten bits at the top of sixteen. Through 32 bits, because the 16 are unsigned."""
+    return ((stored.to(torch.int32) & 0xFFFF) >> 6).to(torch.int16)
+
+
+def _planes_on_card(frame):
+    """A frame NVDEC left on the card -> integer code values, in tensors of their own.
+
+    The decoder uses its surface again for a later frame. FFmpeg writes to it, and PyTorch
+    reads it here, on the same queue of the card (its default stream): each finds the work
+    of the other done, and nothing has to be waited for."""
+    if frame.sw_format is None or frame.sw_format.name != "p010le":
+        raise UnsupportedVideo(f"the decoder returned frames in {frame.sw_format and frame.sw_format.name}; "
+                               "only 10-bit 4:2:0 is supported.")
+    # Handed over as they are: PyTorch's own request would name a stream, which PyAV declines.
+    luma, chroma = (torch.from_dlpack(plane.__dlpack__()) for plane in frame.planes)
+    both = _ten_bits(chroma)
+    return _ten_bits(luma), both[..., 0], both[..., 1]
 
 
 class _Planes:
@@ -235,8 +284,7 @@ class _Planes:
         data = self._buffer.to(self.device) if self.device.type == "cuda" else self._buffer.clone()
         luma, chroma = height * width, half[0] * half[1]
         if name == "p010le":
-            # Ten bits at the top of sixteen. Through 32 bits, because the 16 are unsigned.
-            data = ((data.to(torch.int32) & 0xFFFF) >> 6).to(torch.int16)
+            data = _ten_bits(data)
             both = data[luma:].view(half[0], half[1], 2)
             return data[:luma].view(height, width), both[..., 0], both[..., 1]
         return (data[:luma].view(height, width),
@@ -271,18 +319,21 @@ def read_frames(path, device, on_packet: Optional[Callable] = None,
     frames go to a GPU and the card decodes the file; ``False`` keeps the processor.
     """
     path = os.fspath(path)
+    to_card = torch.device(device).type == "cuda"
     if hardware is None:
-        hardware = torch.device(device).type == "cuda" and hardware_decoding(path)
+        hardware = to_card and hardware_decoding(path)
+    on_card = hardware and to_card and frames_stay_on_card(path)
     with av.open(path) as container:
         stream = container.streams.video[0]
-        decoder = _open_hardware(stream) if hardware else None
+        decoder = _open_hardware(stream, on_card) if hardware else None
         if hardware and decoder is None:
             raise UnsupportedVideo(f"{os.path.basename(path)} cannot be decoded by the graphics card.")
         if decoder is None:
             stream.thread_type = "AUTO"
             stream.codec_context.thread_count = min(os.cpu_count() or 1, _SOFTWARE_THREADS)
         logging.info(f"Decoding {os.path.basename(path)} with "
-                     f"{'the graphics card (NVDEC)' if decoder is not None else 'the processor'}")
+                     f"{'the graphics card (NVDEC)' if decoder is not None else 'the processor'}"
+                     f"{', ' + _ON_CARD if on_card else ''}")
         time_base = stream.time_base
         streams = [stream] + (list(container.streams.audio) if on_packet else [])
         index, planes = 0, None
@@ -306,6 +357,8 @@ def read_frames(path, device, on_packet: Optional[Callable] = None,
                     raise UnsupportedVideo(f"{os.path.basename(path)} has frames without timestamps.")
                 if wanted is not None and not wanted(index):
                     y = u = v = None
+                elif on_card:
+                    y, u, v = _planes_on_card(frame)
                 else:
                     if planes is None:
                         planes = _Planes(frame.height, frame.width, device)

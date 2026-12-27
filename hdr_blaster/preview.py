@@ -233,7 +233,7 @@ def blended_light(path, time_s: float, count: int, device, info=None) -> torch.T
 
 def render_preview(engine, source: PreviewSource, settings: RenderSettings,
                    params: Optional[RenderParams] = None, light: Optional[torch.Tensor] = None,
-                   output_size: Optional[Tuple[int, int]] = None) -> torch.Tensor:
+                   output_size: Optional[Tuple[int, int]] = None, *, follow_screen: bool = True) -> torch.Tensor:
     """The 'after' picture, sRGB, at the size shown: (1, 3, *source.size).
 
     The picture is rendered at its REAL size, exactly as the conversion renders it (the
@@ -247,8 +247,9 @@ def render_preview(engine, source: PreviewSource, settings: RenderSettings,
     ``light`` replaces the frame's own light in the result (motion blur: see
     :func:`blended_light`); the source view keeps showing the frame itself.
     """
-    # One white for both halves of the comparison: the one the source view is made with.
-    settings = replace(settings, white_nits=source.white_nits)
+    # The source and HDR surface always follow the monitor. A shared file has its own white.
+    if follow_screen:
+        settings = replace(settings, white_nits=source.white_nits)
     with torch.inference_mode():
         loader = source.capture_loader or engine.loader
         tm = loader.tone_mapper if source.capture_loader else engine.tone_mapper
