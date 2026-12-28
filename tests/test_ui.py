@@ -210,6 +210,100 @@ def test_inspecting_the_encoded_video_then_saving_the_same_bytes(window, video):
     window._apply(replace(window.options, video_quality="high"))
     assert wait(lambda: window.viewer._result_tag == "SDR before H.264")
 
+
+# ----------------------------------------------------------------- the video format
+
+needs_hevc = pytest.mark.skipif("not __import__('hdr_blaster.video.writer', fromlist=['x']).nvenc_available('hevc_nvenc')",
+                                reason="HEVC 10-bit is written by an NVIDIA card only")
+
+
+def test_whether_hevc_can_be_written_is_asked_once_and_never_at_launch(qapp, tmp_path, video, monkeypatch):
+    """Opening an encoder stops the whole program for a moment: not while the window opens."""
+    from hdr_blaster.ui.window import MainWindow
+    from hdr_blaster.video import writer
+
+    asked, real = [], writer.nvenc_available
+    monkeypatch.setattr(writer, "nvenc_available", lambda encoder="h264_nvenc": asked.append(encoder) or real(encoder))
+    win = MainWindow(str(tmp_path / "other.ini"))
+    try:
+        win.show()
+        assert wait(lambda: win.panel._cuda is not None, 60), "the engine is loaded"
+        settle(0.3)
+        assert asked == [] and win.panel.video_format.isEnabled()
+        win.toggle_advanced(True)
+        assert wait(lambda: win.panel._hevc10 is not None)
+        win.toggle_advanced(False)
+        settle(0.4)
+        win.toggle_advanced(True)
+        win.add_paths([str(video)])
+        assert wait(lambda: win._facts and win._facts["final"])
+        settle(0.2)
+        assert asked == ["hevc_nvenc"]
+    finally:
+        win.close()
+
+
+@needs_hevc
+def test_hevc_is_chosen_in_the_panel_inspected_and_saved_as_inspected(window, video):
+    import av
+
+    window.add_paths([str(video)])
+    assert wait(lambda: window._facts and window._facts["final"])
+    assert window.viewer._result_tag == "SDR before H.264" and window.panel.video_format.currentText() == "H.264"
+    window.encoded_button.click()
+    assert wait(lambda: window.viewer._result_tag == "Encoded MP4 SDR", 120)
+    window.panel.video_format.setCurrentText("HEVC 10-bit")
+    assert window.options.video_format == "hevc10"
+    assert window.bar._full_summary.startswith("MP4, HEVC 10-bit, high quality")
+    assert wait(lambda: window.viewer._result_tag == "SDR before HEVC"), "the H.264 file is not shown for the HEVC one"
+    assert wait(lambda: window._facts["final"])
+    window.encoded_button.click()
+    assert wait(lambda: window.viewer._result_tag == "Encoded MP4 SDR", 120)
+    proof = Path(window.backend._preview_dir.name) / "preview.mp4"
+    encoded = proof.read_bytes()
+    with av.open(str(proof)) as container:
+        from hdr_blaster.video.encoded_preview import rgb_of
+
+        assert container.streams.video[0].codec_context.name == "hevc"
+        assert_displayed_pixels(window, rgb_of(next(container.decode(video=0))))
+    window.convert()
+    assert wait(lambda: idle(window) and window.queue.current.state == "done")
+    assert Path(window.queue.current.outputs[0]).read_bytes() == encoded
+    assert window.bar._full_summary == "Saved clip_SDR.mp4"
+    window.panel.video_format.setCurrentText("H.264")
+    assert wait(lambda: window.viewer._result_tag == "SDR before H.264")
+    assert window.bar._full_summary.startswith("MP4, high quality"), "what is saved is not what is now asked for"
+
+
+def test_without_a_card_that_writes_hevc_the_window_says_h264_and_keeps_the_choice(qapp, tmp_path, video, monkeypatch):
+    from hdr_blaster.ui.window import MainWindow
+    from hdr_blaster.video import writer
+
+    real = writer.nvenc_available
+    monkeypatch.setattr(writer, "nvenc_available", lambda encoder="h264_nvenc": encoder != "hevc_nvenc" and real(encoder))
+    store = str(tmp_path / "chosen.ini")
+    for run in range(2):
+        win = MainWindow(store)
+        try:
+            win.show()
+            if run == 0:
+                win.panel.video_format.setCurrentText("HEVC 10-bit")
+            assert win.options.video_format == "hevc10", "the choice made is kept, for the day the card is there"
+            win.add_paths([str(video)])
+            assert wait(lambda: win.panel._hevc10 is False)
+            assert wait(lambda: win._facts and win._facts["final"] and win.viewer._result_tag == "SDR before H.264")
+            assert not win.panel.video_format.isEnabled() and win.panel.video_format.currentText() == "H.264"
+            assert "NVIDIA" in win.panel.video_format.toolTip()
+            assert win.bar._full_summary == "MP4, high quality, original size, next to the source"
+            if run:
+                win.convert()
+                assert wait(lambda: idle(win) and win.queue.current.state == "done", 60)
+                written = Path(win.queue.current.outputs[0])
+                assert clips.describe(written)["codec"] == "h264" and win.bar._full_summary == f"Saved {written.name}"
+        finally:
+            win.close()
+
+
 def test_a_video_gets_a_provisional_preview_then_the_exact_one(window, video):
     window.add_paths([str(video)])
     assert wait(lambda: window.viewer.has_picture())

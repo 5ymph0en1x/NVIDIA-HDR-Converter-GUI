@@ -7,15 +7,15 @@
 
 ### Your game looked like this. Your screenshot should too.
 
-*NVIDIA HDR captures and recordings, converted to SDR files that keep what the game decided: JXR to JPEG or TIFF, HDR10 to H.264, in one window.*
+*NVIDIA HDR captures and recordings, converted to SDR files that keep what the game decided: JXR to JPEG or TIFF, HDR10 to H.264 or 10-bit HEVC, in one window.*
 
-![Version](https://img.shields.io/badge/version-3.3.0-1f6feb?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-3.4.0-1f6feb?style=for-the-badge)
 ![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.14-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-GPL--3.0-2ea44f?style=for-the-badge)
 
 ![Input](https://img.shields.io/badge/in-JXR%20scRGB%20%C2%B7%20HDR10-e10098?style=for-the-badge)
-![Output](https://img.shields.io/badge/out-JPEG%20%C2%B7%20TIFF%20%C2%B7%20H.264-fe7a16?style=for-the-badge)
+![Output](https://img.shields.io/badge/out-JPEG%20%C2%B7%20TIFF%20%C2%B7%20H.264%20%C2%B7%20HEVC%2010--bit-fe7a16?style=for-the-badge)
 ![GPU](https://img.shields.io/badge/video-NVDEC%20%E2%86%92%20NVENC-76B900?style=for-the-badge&logo=nvidia&logoColor=white)
 ![CPU](https://img.shields.io/badge/CPU-portable-5c2d91?style=for-the-badge)
 
@@ -58,6 +58,7 @@ In Sharing, moving the window changes how the monitor displays the preview. JPEG
 - 🌈 **A neon stays a neon.** The hue of a light does not move as it is brought under white, and a saturated light keeps its dark channel dark instead of washing out to pastel.
 - 🖥️ **It asks your screen what white means.** This screen uses the Windows SDR white for conversion. Sharing fixes the conversion at 203 nits and presents the resulting SDR file at the monitor's own brightness.
 - ⚡ **Video acceleration on NVIDIA.** NVDEC, rendering and NVENC run side by side. A one-minute 1440p recording at 120 fps converts in about a minute on an RTX 4090. The CPU edition decodes in software and encodes with libx264. Both copy the original audio and preserve the timestamps of the frames they keep.
+- 🎚️ **Ten bits when you want them.** Videos are written in H.264, which plays everywhere. On an NVIDIA card, **HEVC 10-bit** keeps finer steps in skies, fog and dark gradients, often in a smaller file, for players and screens that can show it.
 - 🧪 **Fast paths have to prove themselves.** Every accelerated stage is used only after it has produced, on *your* machine, exactly the bits of the plain one. If it does not, the plain one carries on, more slowly, and the log says so.
 - 🔁 **Same picture, same file.** The same capture with the same settings gives the same file, byte for byte, today and next year. And nothing is ever overwritten: results are named `<name>_SDR`, numbered if that name is taken.
 
@@ -124,7 +125,7 @@ The network renders the tones in between; its deep shadows and its lights are bo
   look or operator, anchored on the export white    ◄───────────────┘
        │                                     │
        ▼                                     ▼
-  sRGB, dither, JPEG / TIFF            sRGB, 8-bit planes, NVENC (H.264) + the source's audio
+  sRGB, dither, JPEG / TIFF            sRGB, 8 or 10-bit planes, NVENC (H.264 or HEVC) + the source's audio
        │                                     │
        ▼                                     ▼
   decoded again: that is your preview   decoded again on demand: "Preview encoded MP4"
@@ -150,13 +151,13 @@ None of this shows in a feature list. It is the difference between a file that l
 
 ## Get started
 
-1. Choose a portable build from **[Releases](https://github.com/5ymph0en1x/NVIDIA-HDR-Converter-GUI/releases)** or [build one locally](BUILD.md). For 3.3.0, `HDR_Blaster_v3.3.0-portable.zip` (1.76 GB) uses NVIDIA acceleration and `HDR_Blaster_v3.3.0-cpu-portable.zip` (224 MB) uses software processing.
+1. Choose a portable build from **[Releases](https://github.com/5ymph0en1x/NVIDIA-HDR-Converter-GUI/releases)** or [build one locally](BUILD.md). For 3.4.0, `HDR_Blaster_v3.4.0-portable.zip` (about 1.8 GB) uses NVIDIA acceleration and `HDR_Blaster_v3.4.0-cpu-portable.zip` (about 225 MB) uses software processing.
 2. Unzip it anywhere and start `HDR_Blaster.exe`. Keep it next to its `_internal` folder. Both editions include Python and the models. The accelerated edition needs a recent NVIDIA driver.
 3. Drop a capture, a recording, several files or a whole folder on the window.
 4. Look. The HDR source is on the left of the divider, the SDR result on the right; drag the divider. For a video, the timeline picks the frame.
 5. Choose **This screen** or **Sharing**, pick a look if you wish, and press **Convert**.
 
-The result is written next to the source as `<name>_SDR.jpg` or `<name>_SDR.mp4`. With several files a queue opens on the left: one row per file, with its picture and where its conversion stands. Everything else lives in the **Advanced** panel: a precise operator, exposure and gamma, sharpness, AI colour, JPEG / TIFF / both, video quality, size and frame rate, a destination folder, GPU or CPU.
+The result is written next to the source as `<name>_SDR.jpg` or `<name>_SDR.mp4`. With several files a queue opens on the left: one row per file, with its picture and where its conversion stands. Everything else lives in the **Advanced** panel: a precise operator, exposure and gamma, sharpness, AI colour, JPEG / TIFF / both, video format, quality, size and frame rate, a destination folder, GPU or CPU.
 
 ### Without the window
 
@@ -165,6 +166,7 @@ python NHC.py --convert capture.jxr --target share
 python NHC.py --convert capture.jxr --target screen --method punchy --format Both
 python NHC.py --convert-video recording.mp4 --target share --quality balanced --height 1080 --fps 60
 python NHC.py --convert-video recording.mp4 --white 300 --fps 60 --blur
+python NHC.py --convert-video recording.mp4 --target share --codec hevc10
 python NHC.py --version
 ```
 
@@ -192,9 +194,11 @@ Python 3.14 or later. For a CPU install, replace `cu130` with `cpu` in the PyTor
 | **In** | HDR10 recording | PQ, BT.2020, 10-bit 4:2:0, in MP4, MKV or MOV |
 | **Out** | JPEG | 4:4:4, dithered, sRGB profile |
 | **Out** | TIFF | 16-bit, sRGB profile; the window adds the scene's linear light as a float TIFF |
-| **Out** | MP4 | H.264, BT.709 primaries and matrix, sRGB transfer, the source's audio |
+| **Out** | MP4 | H.264 8-bit (default) or HEVC 10-bit, BT.709 primaries and matrix, sRGB transfer, the source's audio |
 
 SDR, HLG and Dolby Vision files are refused, with an explanation rather than a wrong picture.
+
+HEVC 10-bit is still SDR, with four times as many steps. It is written by the NVIDIA encoder only: without a card that does it, the choice is greyed out and the command line stops with a message. Some players, browsers and messaging apps cannot show it; H.264 is the one to send.
 
 ## Requirements and speed
 

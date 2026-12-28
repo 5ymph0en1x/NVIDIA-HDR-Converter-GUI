@@ -82,6 +82,7 @@ class VideoSettings:
     pre_gamma: float = 1.0
     exposure: float = 1.0
     window_s: float = 1.0                 # time scale of the stabilisation; 0 = none (per-frame)
+    video_format: str = "h264"            # or "hevc10": ten bits, by an NVIDIA card only
 
 
 @dataclass
@@ -298,7 +299,8 @@ def _preflight(dst: str, info: VideoInfo, settings: VideoSettings, size: tuple) 
     folder = os.path.dirname(os.path.abspath(dst))
     if not os.path.isdir(folder):
         raise FileNotFoundError(f"the output folder does not exist: {folder}")
-    writer = VideoWriter(dst, info, quality=settings.quality, size=size, frame_rate=settings.frame_rate)
+    writer = VideoWriter(dst, info, quality=settings.quality, size=size, frame_rate=settings.frame_rate,
+                         video_format=settings.video_format)
     try:
         writer.start()
     except Exception as exc:
@@ -392,7 +394,7 @@ class VideoAnalysis:
 
 
 def analysis_key(settings: VideoSettings) -> tuple:
-    """What an analysis depends on. Quality, output size and frame rate are not part of it:
+    """What an analysis depends on. Quality, format, output size and frame rate are not part of it:
     one analysis serves any encode."""
     r = settings.render
     return (r.method, r.color_strength, r.edge_strength, r.use_enhancement, r.white_nits,
@@ -508,7 +510,8 @@ class _Encoding:
                              size=None if self.size == (info.width, info.height) else self.size,
                              max_bit_rate=budget, average=average, frame_rate=settings.frame_rate,
                              sessions=1 if reference else 2,      # the two hardware encoders at once, or in turns
-                             device=device if self.on_card else None)  # pictures left on the card, or through memory
+                             device=device if self.on_card else None,  # pictures left on the card, or through memory
+                             video_format=settings.video_format)
         encoder = None
         try:
             with open_frames(writer.copy_packet) as frames:
@@ -522,7 +525,7 @@ class _Encoding:
                                      self.render_settings, params=_on_device(plan.stable[index], device),
                                      release_cache=False, fast=chain)
                     srgb = resize_for_output(srgb, self.size)
-                    picture = writer.frame(pts, *to_planes(srgb))
+                    picture = writer.frame(pts, *to_planes(srgb, writer.depth))
                     if encoder is None:
                         writer.encode(picture)
                     else:

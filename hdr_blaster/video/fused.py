@@ -2,7 +2,7 @@
 
 A frame of a recording goes through four stages on the graphics card: its planes become
 the scene's light, the light is rendered (tone mapping, sRGB encoding), and the picture
-becomes 8-bit planes again. Written with PyTorch's own operations, that is about 180 of
+becomes 8-bit (or 10-bit) planes again. Written with PyTorch's own operations, that is about 180 of
 them, each one a pass over the whole picture ordered separately. Measured on a 2560x1440
 recording, ordering them took more time than computing them: 3.8 ms of the 6.4 ms a frame
 cost, while the card waited for the next order.
@@ -139,30 +139,35 @@ template <typename T> void faithful_srgb(T r, T g, T b, T headroom, T slope, T r
 }}"""
 
 
-# --------------------------------------------- the finished picture -> 8-bit planes
-def _luma_code() -> str:
+# ----------------------------------------- the finished picture -> 8 or 10-bit planes
+def _luma_code(depth: int = 8) -> str:
     kr, kb = colour._BT709
     kg = 1.0 - kr - kb
+    finer = 1 << (depth - 8)
+    name = "luma_and_differences" + ("" if depth == 8 else f"_{depth}")
     return f"""
-template <typename T> void luma_and_differences(T r, T g, T b, T& y, T& cb, T& cr) {{
+template <typename T> void {name}(T r, T g, T b, T& y, T& cb, T& cr) {{
     float R = fminf(fmaxf((float)r, 0.0f), 1.0f);
     float G = fminf(fmaxf((float)g, 0.0f), 1.0f);
     float B = fminf(fmaxf((float)b, 0.0f), 1.0f);
     float yp = __fadd_rn(__fadd_rn(__fmul_rn({_f32(kr)}, R), __fmul_rn({_f32(kg)}, G)), __fmul_rn({_f32(kb)}, B));
-    y = (T)fminf(fmaxf(nearbyintf(__fadd_rn(16.0f, __fmul_rn(219.0f, yp))), 0.0f), 255.0f);
+    y = (T)fminf(fmaxf(nearbyintf(__fadd_rn({16.0 * finer}f, __fmul_rn({219.0 * finer}f, yp))), 0.0f), {256.0 * finer - 1.0}f);
     cb = (T)__fmul_rn(__fsub_rn(B, yp), {_inverse(2.0 * (1.0 - kb))});
     cr = (T)__fmul_rn(__fsub_rn(R, yp), {_inverse(2.0 * (1.0 - kr))});
 }}"""
 
 
 # [1, 2, 1] / 4 across, centred on the even columns, then the two rows averaged; quantised.
-_CHROMA_SAMPLE = """
-template <typename T> T chroma_sample(T a0, T a1, T a2, T b0, T b1, T b2) {
+def _chroma_sample_code(depth: int = 8) -> str:
+    finer = 1 << (depth - 8)
+    name = "chroma_sample" + ("" if depth == 8 else f"_{depth}")
+    return f"""
+template <typename T> T {name}(T a0, T a1, T a2, T b0, T b1, T b2) {{
     float top = __fadd_rn(__fadd_rn(__fmul_rn(0.25f, (float)a0), __fmul_rn(0.5f, (float)a1)), __fmul_rn(0.25f, (float)a2));
     float low = __fadd_rn(__fadd_rn(__fmul_rn(0.25f, (float)b0), __fmul_rn(0.5f, (float)b1)), __fmul_rn(0.25f, (float)b2));
     float c = __fmul_rn(0.5f, __fadd_rn(top, low));
-    return (T)fminf(fmaxf(nearbyintf(__fadd_rn(128.0f, __fmul_rn(224.0f, c))), 0.0f), 255.0f);
-}"""
+    return (T)fminf(fmaxf(nearbyintf(__fadd_rn({128.0 * finer}f, __fmul_rn({224.0 * finer}f, c))), 0.0f), {256.0 * finer - 1.0}f);
+}}"""
 
 
 # The plain stage mixes the three colours with a matrix product, and the library behind it
@@ -194,8 +199,9 @@ class Chain:
         self._chroma_rows = _create_jit_fn(_CHROMA_ROWS, offset=0.0, scale=1.0)
         self._light = _create_multi_output_jit_fn(_light_code(), num_outputs=3, y_offset=0.0, y_scale=1.0)
         self._faithful = _create_multi_output_jit_fn(_faithful_code(), num_outputs=3, relative=1.0)
-        self._luma = _create_multi_output_jit_fn(_luma_code(), num_outputs=3)
-        self._chroma_sample = _create_jit_fn(_CHROMA_SAMPLE)
+        # by depth; a stage is compiled the first time it is used
+        self._luma = {depth: _create_multi_output_jit_fn(_luma_code(depth), num_outputs=3) for depth in (8, 10)}
+        self._chroma_sample = {depth: _create_jit_fn(_chroma_sample_code(depth)) for depth in (8, 10)}
         self._verdicts = {}                 # (stage, kind of input) -> the fused stage may be used
         self._rows = {}                     # chroma height -> what enlarging its rows needs
         self._columns = {}                  # chroma width -> which samples stand left and right of each pixel
@@ -322,14 +328,15 @@ class Chain:
         return self._checked("Faithful rendering", kind, plain, self._faithful_srgb, self._hard_scenes,
                              (linear, peak, white_nits))
 
-    # ---------------------------------------------- the picture -> 8-bit planes
-    def _srgb_to_yuv420(self, srgb):
-        y, cb, cr = self._luma(srgb[:, 0:1], srgb[:, 1:2], srgb[:, 2:3])
+    # ------------------------------------------ the picture -> 8 or 10-bit planes
+    def _srgb_to_yuv420(self, srgb, depth: int = 8):
+        codes = torch.uint8 if depth == 8 else torch.int16
+        y, cb, cr = self._luma[depth](srgb[:, 0:1], srgb[:, 1:2], srgb[:, 2:3])
         both = torch.nn.functional.pad(torch.cat((cb, cr), dim=1), (1, 1, 0, 0), mode="replicate")
         top, low = both[..., 0::2, :], both[..., 1::2, :]
-        chroma = self._chroma_sample(top[..., 0:-2:2], top[..., 1:-1:2], top[..., 2::2],
-                                     low[..., 0:-2:2], low[..., 1:-1:2], low[..., 2::2]).to(torch.uint8)
-        return y.to(torch.uint8)[0, 0], chroma[0, 0], chroma[0, 1]
+        chroma = self._chroma_sample[depth](top[..., 0:-2:2], top[..., 1:-1:2], top[..., 2::2],
+                                            low[..., 0:-2:2], low[..., 1:-1:2], low[..., 2::2]).to(codes)
+        return y.to(codes)[0, 0], chroma[0, 0], chroma[0, 1]
 
     @staticmethod
     def _hard_pictures(srgb):
@@ -338,14 +345,15 @@ class Chain:
         steps = (torch.arange(srgb.numel(), device=srgb.device, dtype=torch.float32).reshape(srgb.shape) % 4097) / 4096
         return [(noise * 1.4 - 0.2,), (noise,), (steps,), (torch.round(noise * 255) / 255,)]
 
-    def srgb_to_yuv420(self, srgb) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def srgb_to_yuv420(self, srgb, depth: int = 8) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """:func:`colour.srgb_to_yuv420`."""
         usual = (srgb.dim() == 4 and srgb.shape[0] == 1 and srgb.shape[1] == 3 and srgb.dtype == torch.float32
                  and srgb.shape[-2] % 2 == 0 and srgb.shape[-1] % 2 == 0 and srgb.device.type == "cuda")
-        if not usual:
-            return colour.srgb_to_yuv420(srgb)
-        return self._checked("picture to 8-bit planes", tuple(srgb.shape[-2:]), colour.srgb_to_yuv420,
-                             self._srgb_to_yuv420, self._hard_pictures, (srgb,))
+        if not usual or depth not in self._luma:
+            return colour.srgb_to_yuv420(srgb, depth)
+        return self._checked(f"picture to {depth}-bit planes", tuple(srgb.shape[-2:]), colour.srgb_to_yuv420,
+                             self._srgb_to_yuv420, lambda *_: [(*case, depth) for case in self._hard_pictures(srgb)],
+                             (srgb, depth))
 
 
 _chains = {}

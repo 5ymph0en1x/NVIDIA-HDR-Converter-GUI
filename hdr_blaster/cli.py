@@ -84,7 +84,8 @@ def _cli_convert_video(argv) -> int:
     """Headless video conversion.
 
         NHC.py --convert-video INPUT.mp4 [--out OUTPUT.mp4] [--method punchy]
-               [--quality high|balanced|compact] [--height 1080] [--fps 60] [--blur] [--color 0] [--edge 0]
+               [--codec h264|hevc10] [--quality high|balanced|compact] [--height 1080] [--fps 60] [--blur]
+               [--color 0] [--edge 0]
 
     Without --out the result is written next to the source as INPUT_SDR.mp4 (never
     overwriting). Returns an exit code: 0 done, 2 unsupported input, 1 other failure.
@@ -96,6 +97,9 @@ def _cli_convert_video(argv) -> int:
                         choices=sorted(SUPPORTED_TONE_MAPS | {"auto"}),
                         help="look or operator (default: faithful; 'auto' picks one operator for the whole video)")
     _add_target(parser)
+    parser.add_argument("--codec", default="h264", choices=["h264", "hevc10"],
+                        help="h264 plays everywhere (default); hevc10 is HEVC in ten bits, for finer gradients, and needs an "
+                             "NVIDIA card to write it and a player that reads it")
     parser.add_argument("--quality", default="high", choices=["high", "balanced", "compact"])
     parser.add_argument("--height", type=int, default=None, help="scale down to this height, e.g. 1080")
     parser.add_argument("--fps", type=float, default=None,
@@ -117,7 +121,8 @@ def _cli_convert_video(argv) -> int:
         render=RenderSettings(method=None if args.method == "auto" else args.method,
                               color_strength=args.color, edge_strength=args.edge,
                               white_nits=_export_white(args)),
-        quality=args.quality, out_height=args.height, frame_rate=args.fps, motion_blur=args.blur)
+        quality=args.quality, out_height=args.height, frame_rate=args.fps, motion_blur=args.blur,
+        video_format=args.codec)
     last = {"stage": None, "tenth": -1}
 
     def progress(stage, done, total):

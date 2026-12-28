@@ -3,14 +3,15 @@
 HDR Blaster ships as a **self-contained folder**: `HDR_Blaster.exe` (the Qt window, photos and
 videos) and, next to it, `_internal`, the libraries it loads. Both editions bundle Python,
 PyTorch, Qt, the colour models and FFmpeg. The CUDA edition uses the NVIDIA driver.
-The CPU edition uses software decoding and libx264. Keep the executable and its folder together.
+The CPU edition uses software decoding and libx264, and does not write HEVC. Keep the
+executable and its folder together.
 
-### Measured downloads for 3.3.0
+### Measured downloads for 3.4.0
 
 | Archive | ZIP | Extracted files |
 |---|---:|---:|
-| `HDR_Blaster_v3.3.0-cpu-portable.zip` | 224.2 MB | 590.7 MB |
-| `HDR_Blaster_v3.3.0-portable.zip` | 1,759.1 MB | 2,634.1 MB |
+| `HDR_Blaster_v3.4.0-cpu-portable.zip` | 224.2 MB | 590.7 MB |
+| `HDR_Blaster_v3.4.0-portable.zip` | 1,759.1 MB | 2,634.1 MB |
 
 These are decimal MB from the Windows builds of 2026-12-27. The CPU download is 87.3% smaller
 than the CUDA download.
@@ -44,15 +45,16 @@ The only native imagecodecs extensions needed are the JPEG XR decoder, the TIFF 
 and their shared support. Test both formats whenever changing the PyInstaller spec.
 
 ```powershell
-.venv\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.3.0-portable.zip samples\shot.jxr
-build\cpu-env\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.3.0-cpu-portable.zip samples\shot.jxr
+.venv\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.4.0-portable.zip samples\shot.jxr
+build\cpu-env\Scripts\python.exe tests\check_portable.py dist\HDR_Blaster_v3.4.0-cpu-portable.zip samples\shot.jxr
 ```
 
 Use a real capture in place of `shot.jxr`. The check extracts a local build in a temporary
 directory, restricts PATH to Windows, compares the Sharing JPEG byte for byte with an explicit
 203-nit export, reads the 16-bit TIFF and checks a generated HDR10 clip for H.264, timestamps
-and audio payload size. For the CPU package it limits the process to four logical processors,
-hides CUDA devices and requires software encoding.
+and audio payload size, then the same clip in HEVC 10-bit. For the CPU package it limits the
+process to four logical processors, hides CUDA devices, requires software encoding and expects
+HEVC to be refused with its message.
 
 The CPU path queues at most two frames per input and output stage. Faithful uses the whole
 frame for peak measurement and the logarithmic curve, then processes 128 rows of colour at
@@ -204,6 +206,19 @@ memory, which is checked on each machine, for each size, before it is relied on.
 sizes whose width is a multiple of 32 and height a multiple of 8 go that way: the encoder
 misreads unaligned card memory and can leave the card in error for the whole program.
 
+## HEVC 10-bit
+
+`--codec hevc10`, or **Video format** in the window, writes HEVC Main 10 with `hevc_nvenc`
+(`hdr_blaster/video/writer.py`, `_ENCODERS`): the same segments, ceilings and colours as H.264,
+planes of ten bits, and the stream named `hvc1`, which Apple's players ask for. Three things to know:
+
+- There is no software way. The libx265 that comes with PyAV 19.0.2 is built without its assembly
+  code (`[noasm]`) and makes 3 to 5 pictures a second in 1440p. Look again when PyAV changes.
+- `hevc_nvenc` drops an option whose name it does not know, without a word: `spatial_aq` is one,
+  `spatial-aq` is the right one. `tests/test_video_io.py` holds the names.
+- Whether the card writes it is found out by opening the encoder, which stops the whole program
+  for some 0.2 s: the window asks with the first video or the settings panel, never at launch.
+
 ## One reading of the file, or two
 
 On a card a video is decoded once: its frames stay in the card's memory while the ones that
@@ -240,5 +255,5 @@ by `tools\make_icon.py`). The heavy `training\datasets\` and
 The trim was verified on Python 3.14.2 / torch 2.11.0+cu130 / RTX 4090, **with the CUDA
 Toolkit scrubbed from the environment** (clean end-user machine simulation), on the one-file
 build of 2026-11-25: it self-tests green (`--selftest` converts a JXR on CUDA) and the windowed
-GUI initializes on CUDA and reaches its main event loop. For 3.3.0, `tests/check_portable.py`
+GUI initializes on CUDA and reaches its main event loop. For 3.4.0, `tests/check_portable.py`
 also exercised the extracted folder builds with only Windows directories on PATH.

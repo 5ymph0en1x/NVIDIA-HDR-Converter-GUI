@@ -142,11 +142,15 @@ def yuv_to_scrgb(y: torch.Tensor, u: torch.Tensor, v: torch.Tensor, fmt: FrameFo
     return scrgb
 
 
-def srgb_to_yuv420(srgb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Finished sRGB image (1, 3, H, W) in [0, 1] -> 8-bit BT.709 limited-range planes.
+def srgb_to_yuv420(srgb: torch.Tensor, depth: int = 8) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Finished sRGB image (1, 3, H, W) in [0, 1] -> BT.709 limited-range planes of 8 or 10 bits.
 
-    Returns ``(y (H, W), u (H/2, W/2), v (H/2, W/2))`` as uint8, chroma sited left.
+    Returns ``(y (H, W), u (H/2, W/2), v (H/2, W/2))``, chroma sited left: uint8 for 8
+    bits, int16 holding 0 to 1023 for 10. Two bits more are the same scale cut four times
+    finer: the picture is rounded once, to the depth asked for.
     """
+    if depth not in (8, 10):
+        raise ValueError(f"planes are made of 8 or 10 bits, not {depth}")
     _, _, height, width = srgb.shape
     if height % 2 or width % 2:
         raise ValueError(f"4:2:0 needs even dimensions, got {width}x{height}")
@@ -164,7 +168,10 @@ def srgb_to_yuv420(srgb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torc
         c = 0.25 * c[..., 0:-2:2] + 0.5 * c[..., 1:-1:2] + 0.25 * c[..., 2::2]
         return 0.5 * (c[..., 0::2, :] + c[..., 1::2, :])
 
+    finer = 1 << (depth - 8)
+
     def quantise(plane, offset, span):
-        return (offset + span * plane).round().clamp(0.0, 255.0).to(torch.uint8)[0, 0]
+        codes = (offset * finer + span * finer * plane).round().clamp(0.0, 256.0 * finer - 1.0)
+        return codes.to(torch.uint8 if depth == 8 else torch.int16)[0, 0]
 
     return quantise(yp, 16.0, 219.0), quantise(subsample(cb), 128.0, 224.0), quantise(subsample(cr), 128.0, 224.0)

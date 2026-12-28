@@ -189,7 +189,7 @@ def test_the_software_encoder_keeps_one_encoder_for_the_whole_stream(long_clip, 
 def test_the_software_encoder_is_not_cut_into_segments(long_clip, tmp_path, monkeypatch):
     """A video longer than a segment, encoded by the processor: one encoder, one stream, as before."""
     monkeypatch.setattr(writer, "SEGMENT_FRAMES", 11)
-    monkeypatch.setattr(writer, "pick_encoder", lambda: "libx264")
+    monkeypatch.setattr(writer, "pick_encoder", lambda *_: "libx264")
     made = []
     monkeypatch.setattr(VideoWriter, "_new_encoder", lambda self: made.append(1))
     cpu = torch.device("cpu")

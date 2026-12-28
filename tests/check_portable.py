@@ -23,10 +23,10 @@ def check(exe, folder, sample, cpu):
         process.cpu_affinity(cores)
         env.update(OMP_NUM_THREADS=str(len(cores)), MKL_NUM_THREADS=str(len(cores)), CUDA_VISIBLE_DEVICES="")
 
-    def run(*args):
+    def run(*args, refused=False):
         result = subprocess.run([exe, *args], cwd=folder, env=env, timeout=300)
         log = exe.with_name("nhc_console.log").read_text(encoding="utf-8")
-        if result.returncode or "white=203 nits" not in log:
+        if result.returncode != (2 if refused else 0) or not refused and "white=203 nits" not in log:
             raise RuntimeError(log)
         print(log.strip().splitlines()[-1], flush=True)
         return log
@@ -50,6 +50,15 @@ def check(exe, folder, sample, cpu):
     after = video_clips.describe(folder / "clip_SDR.mp4")
     assert after["codec"] == "h264" and after["trc"] == 13
     assert after["pts_s"] == before["pts_s"] and after["audio_bytes"] == before["audio_bytes"]
+
+    # HEVC 10-bit: written by the card, refused in so many words where there is none.
+    log = run("--convert-video", clip, "--target", "share", "--codec", "hevc10", "--out", "ten.mp4", refused=cpu)
+    if cpu:
+        assert "HEVC 10-bit needs an NVIDIA graphics card" in log and not (folder / "ten.mp4").exists()
+        return
+    ten = video_clips.describe(folder / "ten.mp4")
+    assert (ten["codec"], ten["pix_fmt"], ten["trc"]) == ("hevc", "yuv420p10le", 13)
+    assert ten["pts_s"] == before["pts_s"] and ten["audio_bytes"] == before["audio_bytes"]
 
 
 def main():

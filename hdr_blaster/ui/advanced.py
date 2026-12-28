@@ -7,14 +7,17 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout, Q
                                QScrollArea, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 
 from .widgets import CloseButton, Combo, Switch
-from ..session import (IMAGE_FORMATS, OPERATORS, RANGES, VIDEO_FRAME_RATES, VIDEO_HEIGHTS, VIDEO_QUALITIES,
-                       Options)
+from ..session import (IMAGE_FORMATS, OPERATORS, RANGES, VIDEO_FORMATS, VIDEO_FRAME_RATES, VIDEO_HEIGHTS,
+                       VIDEO_QUALITIES, Options)
 
 PANEL_WIDTH = 340
+VIDEO_FORMAT_NAMES = {"h264": "H.264", "hevc10": "HEVC 10-bit"}
 QUALITY_NAMES = {"high": "High", "balanced": "Balanced", "compact": "Compact"}
 HEIGHT_NAMES = {0: "Original size", 1080: "1080p", 720: "720p"}
 RATE_NAMES = {0: "Original", 120: "120 fps", 60: "60 fps", 30: "30 fps"}
 FORMAT_NAMES = {"JPEG": "JPEG", "TIFF": "TIFF", "Both": "JPEG and TIFF"}
+FORMAT_TIP = ("H.264 plays everywhere. HEVC 10-bit keeps finer gradients, often in a smaller\n"
+              "file, but some players, browsers and messaging apps cannot show it.")
 
 
 def breakable(path: str, run: int = 18) -> str:
@@ -46,6 +49,7 @@ class AdvancedPanel(QWidget):
         self._options = Options()
         self._loading = False
         self._cuda = None                    # whether a graphics card can be used: not known until the engine is loaded
+        self._hevc10 = None                  # whether the card writes HEVC 10-bit: not known until it is asked
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -89,6 +93,8 @@ class AdvancedPanel(QWidget):
 
         self._section("Output")
         self.image_format = self._combo("Captures", [FORMAT_NAMES[f] for f in IMAGE_FORMATS])
+        self.video_format = self._combo("Video format", [VIDEO_FORMAT_NAMES[f] for f in VIDEO_FORMATS])
+        self.video_format.setToolTip(FORMAT_TIP)
         self.video_quality = self._combo("Video quality", [QUALITY_NAMES[q] for q in VIDEO_QUALITIES])
         self.video_height = self._combo("Video size", [HEIGHT_NAMES[h] for h in VIDEO_HEIGHTS])
         self.video_fps = self._combo("Frame rate", [RATE_NAMES[r] for r in VIDEO_FRAME_RATES])
@@ -139,6 +145,7 @@ class AdvancedPanel(QWidget):
         self.ai_color.valueChanged.connect(lambda v: self._set("ai_color", float(v)))
         self.video_enhance.toggled.connect(lambda v: self._set("video_enhance", bool(v)))
         self.image_format.currentIndexChanged.connect(lambda i: self._set("image_format", IMAGE_FORMATS[i]))
+        self.video_format.currentIndexChanged.connect(lambda i: self._set("video_format", VIDEO_FORMATS[i]))
         self.video_quality.currentIndexChanged.connect(lambda i: self._set("video_quality", VIDEO_QUALITIES[i]))
         self.video_height.currentIndexChanged.connect(lambda i: self._set("video_height", VIDEO_HEIGHTS[i]))
         self.video_fps.currentIndexChanged.connect(lambda i: self._set("video_fps", VIDEO_FRAME_RATES[i]))
@@ -211,6 +218,16 @@ class AdvancedPanel(QWidget):
                                 else "No CUDA graphics card was found: conversions run on the processor.")
         self.set_options(self._options)
 
+    def set_hevc10(self, available: bool) -> None:
+        """What the card answered. Where HEVC 10-bit cannot be written the list stays on H.264
+        and cannot be opened; the option itself is left as the user set it."""
+        self._hevc10 = bool(available)
+        self.video_format.setEnabled(self._hevc10)
+        self.video_format.setToolTip(FORMAT_TIP if self._hevc10 else
+                                     "HEVC 10-bit needs an NVIDIA graphics card that encodes it, and none was found:\n"
+                                     "videos are written in H.264.")
+        self.set_options(self._options)
+
     def set_options(self, options: Options) -> None:
         """Show these options without announcing a change."""
         self._options = options
@@ -223,6 +240,8 @@ class AdvancedPanel(QWidget):
             self.ai_color.setValue(int(round(options.ai_color)))
             self.video_enhance.setChecked(options.video_enhance)
             self.image_format.setCurrentIndex(IMAGE_FORMATS.index(options.image_format))
+            self.video_format.setCurrentIndex(
+                VIDEO_FORMATS.index("h264" if self._hevc10 is False else options.video_format))
             self.video_quality.setCurrentIndex(VIDEO_QUALITIES.index(options.video_quality))
             self.video_height.setCurrentIndex(VIDEO_HEIGHTS.index(options.video_height))
             self.video_fps.setCurrentIndex(VIDEO_FRAME_RATES.index(options.video_fps))

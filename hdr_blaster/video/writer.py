@@ -1,4 +1,5 @@
-"""Writing the SDR result with PyAV: H.264 in MP4, BT.709, source timestamps, audio copied.
+"""Writing the SDR result with PyAV: H.264 (8 bits) or HEVC (10 bits) in MP4, BT.709, source
+timestamps, audio copied.
 
 With the hardware encoder (NVENC) the video is encoded in segments of
 :data:`SEGMENT_FRAMES` pictures by two encoders that take turns: the first encodes the
@@ -27,6 +28,8 @@ another matter and needs nothing: it grants two encoders like any other and shar
 chip between them; the file is the same, only not made faster.
 
 The software encoder (libx264) uses every core by itself: one encoder, the whole stream.
+HEVC has none here: the libx265 that comes with PyAV is built without its assembly code, and
+makes 3 to 5 pictures a second in 1440p where libx264 makes 38 (measured, Ryzen 9 5950X).
 
 Pictures computed on the graphics card are handed to the hardware encoder there
 (``device``): it reads them where they are, instead of each being brought back to main
@@ -41,20 +44,44 @@ import os
 import sys
 import queue
 import threading
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Optional
 
 import av
 import torch
 
-from .reader import VideoInfo
+from .reader import UnsupportedVideo, VideoInfo
 
-# quality: constant-quality level, and the share of the source's video bit rate we may use.
-# The cap is what keeps the result lighter than the source whatever the content.
+# quality: constant-quality level (of H.264), and the share of the source's video bit rate we
+# may use. The cap is what keeps the result lighter than the source whatever the content.
 QUALITY = {
     "high": {"level": 18, "cap": 0.90},
     "balanced": {"level": 22, "cap": 0.55},
     "compact": {"level": 27, "cap": 0.30},
+}
+# The same three levels for HEVC in ten bits: on three real recordings each gave a picture at
+# least as close to the one rendered as H.264's, for fewer bits (measured).
+_HEVC_LEVELS = {"high": 19, "balanced": 23, "compact": 27}
+
+VIDEO_FORMATS = ("h264", "hevc10")
+
+
+@dataclass(frozen=True)
+class _Encoder:
+    """What an encoder is given, and how."""
+    depth: int                         # bits per sample of the planes it takes
+    in_memory: str                     # the frames that carry them, through main memory
+    on_card: Optional[str] = None      # the same left on the card; None for a software encoder
+    profile: str = "high"
+    tag: Optional[str] = None          # the stream's name in the container, when FFmpeg's own will not do
+
+
+_ENCODERS = {
+    "h264_nvenc": _Encoder(8, "yuv420p", "nv12"),
+    "libx264": _Encoder(8, "yuv420p"),
+    # "hvc1" rather than "hev1": Apple's players show nothing under the other name.
+    "hevc_nvenc": _Encoder(10, "p010le", "p010le", profile="main10", tag="hvc1"),
 }
 
 # H.273 code points of the output
@@ -72,23 +99,36 @@ _END = object()
 _TICK = 0.05                      # seconds between two looks at "did something fail meanwhile?"
 
 
-@functools.lru_cache(maxsize=1)
-def nvenc_available() -> bool:
-    """True when the NVIDIA hardware H.264 encoder can actually be opened on this machine."""
+@functools.lru_cache(maxsize=None)
+def nvenc_available(encoder: str = "h264_nvenc") -> bool:
+    """True when this NVIDIA hardware encoder can actually be opened on this machine, for the
+    pictures it would be given here (a card may write HEVC and not in ten bits).
+
+    Asked once: opening an encoder stops the whole program for 0.2 s (measured)."""
     if getattr(sys, "frozen", False) and torch.version.cuda is None:
         return False  # The CPU portable must also run independently of the NVIDIA driver on hybrid PCs.
     try:
-        cc = av.CodecContext.create("h264_nvenc", "w")
-        cc.width, cc.height, cc.pix_fmt = 256, 144, "yuv420p"
+        cc = av.CodecContext.create(encoder, "w")
+        cc.width, cc.height, cc.pix_fmt = 256, 144, _ENCODERS[encoder].in_memory
         cc.time_base = Fraction(1, 30)
+        cc.options = {"profile": _ENCODERS[encoder].profile}
         cc.open()
         return True
     except Exception as exc:  # no NVIDIA GPU, old driver, encoder missing from the build
-        logging.info(f"NVENC not available, using the software encoder: {exc}")
+        logging.info(f"The hardware encoder {encoder} is not available: {exc}")
         return False
 
 
-def pick_encoder() -> str:
+def pick_encoder(video_format: str = "h264") -> str:
+    """The encoder that writes this format here. HEVC is never replaced by H.264 in silence:
+    without a card that writes it, it is refused."""
+    if video_format not in VIDEO_FORMATS:
+        raise ValueError(f"unknown video format '{video_format}' (expected one of {VIDEO_FORMATS})")
+    if video_format == "hevc10":
+        if not nvenc_available("hevc_nvenc"):
+            raise UnsupportedVideo("HEVC 10-bit needs an NVIDIA graphics card that encodes it, and none was "
+                                   "found. Choose H.264 instead.")
+        return "hevc_nvenc"
     return "h264_nvenc" if nvenc_available() else "libx264"
 
 
@@ -96,18 +136,17 @@ def encoder_options(encoder: str, quality: str, max_bit_rate: int, average: bool
     """Encoder settings. Normally quality-driven with a ceiling (``max_bit_rate``). With
     ``average`` the encoder aims at ``max_bit_rate`` as the mean rate of the whole file
     instead: less efficient, but the file size becomes predictable."""
+    profile = _ENCODERS[encoder].profile
+    level = str(_HEVC_LEVELS[quality] if encoder == "hevc_nvenc" else QUALITY[quality]["level"])
     if average:
         rate = {"maxrate": str(int(max_bit_rate * 1.5)), "bufsize": str(max_bit_rate)}
-        if encoder == "h264_nvenc":
-            return {"preset": "p6", "tune": "hq", "rc": "vbr", "profile": "high",
-                    "spatial-aq": "1", "temporal-aq": "1", **_KEY_FRAMES, **rate}
-        return {"preset": "medium", "profile": "high", **rate}
-    level = QUALITY[quality]["level"]
-    rate = {"maxrate": str(max_bit_rate), "bufsize": str(2 * max_bit_rate)}
-    if encoder == "h264_nvenc":
-        return {"preset": "p6", "tune": "hq", "rc": "vbr", "cq": str(level), "profile": "high",
+    else:
+        rate = {"maxrate": str(max_bit_rate), "bufsize": str(2 * max_bit_rate)}
+    if _ENCODERS[encoder].on_card:
+        # (These names are written with dashes: hevc_nvenc drops "spatial_aq" without a word.)
+        return {"preset": "p6", "tune": "hq", "rc": "vbr", **({} if average else {"cq": level}), "profile": profile,
                 "spatial-aq": "1", "temporal-aq": "1", **_KEY_FRAMES, **rate}
-    return {"preset": "medium", "crf": str(level), "profile": "high", **rate}
+    return {"preset": "medium", **({} if average else {"crf": level}), "profile": profile, **rate}
 
 
 _FLUSH = object()
@@ -126,25 +165,35 @@ def _card():
 
 def _block(y: torch.Tensor, u: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """The three planes as the encoder reads them on the card: one block of memory, the
-    luma rows, then right behind them the chroma rows, blue and red samples in turn (NV12).
+    luma rows, then right behind them the chroma rows, blue and red samples in turn (NV12,
+    or P010 for ten bits, which stand at the top of sixteen).
     One block, because the encoder is given where the luma starts and looks for the chroma
     after it: two separate tensors gave pictures with someone else's memory as colour."""
     height, width = y.shape
-    block = torch.empty(height * 3 // 2, width, dtype=torch.uint8, device=y.device)
+    if y.dtype != torch.uint8:
+        y, u, v = y << 6, u << 6, v << 6
+    block = torch.empty(height * 3 // 2, width, dtype=y.dtype, device=y.device)
     block[:height] = y
     chroma = block[height:].view(height // 2, width // 2, 2)
     chroma[..., 0] = u
     chroma[..., 1] = v
-    return block
+    return block if block.dtype == torch.uint8 else block.view(torch.uint16)
 
 
 def _card_frame(block: torch.Tensor, width: int, height: int):
     torch.cuda.synchronize(block.device)           # written, before the encoder reads it
-    return av.VideoFrame.from_dlpack((block[:height], block[height:]), format="nv12", width=width, height=height,
-                                     current_ctx=True)
+    return av.VideoFrame.from_dlpack((block[:height], block[height:]), width=width, height=height, current_ctx=True,
+                                     format="nv12" if block.dtype == torch.uint8 else "p010le")
 
 
 def _memory_frame(y: torch.Tensor, u: torch.Tensor, v: torch.Tensor, width: int, height: int):
+    if y.dtype != torch.uint8:
+        block = _block(y, u, v)
+        picture = av.VideoFrame(width, height, "p010le")
+        for plane, tensor in zip(picture.planes, (block[:height], block[height:])):
+            stored = torch.frombuffer(plane, dtype=torch.uint16).view(tensor.shape[0], plane.line_size // 2)
+            stored[:, :width].copy_(tensor)
+        return picture
     picture = av.VideoFrame(width, height, "yuv420p")
     for plane, tensor in zip(picture.planes, (y, u, v)):
         rows, columns = tensor.shape
@@ -153,22 +202,19 @@ def _memory_frame(y: torch.Tensor, u: torch.Tensor, v: torch.Tensor, width: int,
     return picture
 
 
-_TRIAL = {"preset": "p6", "tune": "hq", "rc": "vbr", "cq": "18", "profile": "high", "spatial-aq": "1",
-          "temporal-aq": "1", "forced-idr": "1", "maxrate": "20000000", "bufsize": "40000000"}
-
-
-def _packets_of(width: int, height: int, on_card: bool) -> bytes:
+def _packets_of(width: int, height: int, on_card: bool, name: str = "h264_nvenc") -> bytes:
     """A few difficult pictures of this size through the hardware encoder, handed over on
     the card or through memory: everything it gives back, end to end."""
     device = torch.device("cuda")
     g = torch.Generator(device=device).manual_seed(20261127)
-    luma = torch.randint(0, 256, (height, width), dtype=torch.uint8, device=device, generator=g)
-    colour = torch.randint(0, 256, (2, height // 2, width // 2), dtype=torch.uint8, device=device, generator=g)
-    encoder = av.CodecContext.create("h264_nvenc", "w", hwaccel=_card()) if on_card \
-        else av.CodecContext.create("h264_nvenc", "w")
-    encoder.width, encoder.height, encoder.pix_fmt = width, height, "cuda" if on_card else "yuv420p"
+    codes, dtype = (256, torch.uint8) if _ENCODERS[name].depth == 8 else (1024, torch.int16)
+    luma = torch.randint(0, codes, (height, width), dtype=dtype, device=device, generator=g)
+    colour = torch.randint(0, codes, (2, height // 2, width // 2), dtype=dtype, device=device, generator=g)
+    encoder = av.CodecContext.create(name, "w", hwaccel=_card()) if on_card else av.CodecContext.create(name, "w")
+    encoder.width, encoder.height = width, height
+    _give_pictures(encoder, name, on_card)
     encoder.time_base, encoder.framerate = Fraction(1, 90000), Fraction(60, 1)
-    encoder.options = dict(_TRIAL)
+    encoder.options = encoder_options(name, "high", 20_000_000)
     encoder.open()
     out = []
     for n in range(6):
@@ -184,12 +230,20 @@ def _packets_of(width: int, height: int, on_card: bool) -> bytes:
 _card_checked = {}
 
 
-def hand_over_on_card(width: int, height: int) -> bool:
+def _give_pictures(context, name: str, on_card: bool) -> None:
+    """Tell an encoder not yet open what its pictures are: frames in main memory, or on the
+    card, and then holding what."""
+    context.pix_fmt = "cuda" if on_card else _ENCODERS[name].in_memory
+    if on_card:
+        context.sw_format = _ENCODERS[name].on_card
+
+
+def hand_over_on_card(width: int, height: int, encoder: str = "h264_nvenc") -> bool:
     """True when the hardware encoder, given pictures of this size where the card computed
     them, gives the very packets it gives for the same pictures handed over through
-    memory. Tried for real, once per size. Anything else (no such way with this driver, a
+    memory. Tried for real, once per encoder and size. Anything else (no such way with this driver, a
     card that reads its own memory otherwise) ends here, and pictures go through memory."""
-    key = (int(width), int(height))
+    key = (int(width), int(height), encoder)
     if width % 32 or height % 8:
         # Not even tried: with rows that are not a round number of bytes the encoder refuses
         # the picture (1918, 854 wide) or, worse, misreads the card's memory and leaves the
@@ -197,15 +251,15 @@ def hand_over_on_card(width: int, height: int) -> bool:
         return False
     if key not in _card_checked:
         try:
-            usable = _packets_of(width, height, True) == _packets_of(width, height, False)
+            usable = _packets_of(width, height, True, encoder) == _packets_of(width, height, False, encoder)
             reason = "the encoder does not give the same packets that way"
         except Exception as exc:
             usable, reason = False, f"{type(exc).__name__}: {str(exc)[:160]}"
         _card_checked[key] = usable
         if usable:
-            logging.info(f"Pictures of {width}x{height} are handed to the encoder on the card: the same packets.")
+            logging.info(f"Pictures of {width}x{height} are handed to {encoder} on the card: the same packets.")
         else:
-            logging.info(f"Pictures of {width}x{height} go to the encoder through main memory ({reason}).")
+            logging.info(f"Pictures of {width}x{height} go to {encoder} through main memory ({reason}).")
     return _card_checked[key]
 
 
@@ -233,12 +287,15 @@ class VideoWriter:
     ``device``: where the pictures given to :meth:`frame` are computed. On a graphics card,
     with the hardware encoder, they are handed over there; ``None`` (the reference way)
     brings them through main memory. The file is the same. With a card, the writer must
-    be made, and :meth:`frame` called, by a thread that computes on it."""
+    be made, and :meth:`frame` called, by a thread that computes on it.
+
+    ``video_format``: "h264", or "hevc10", which takes planes of ten bits (:attr:`depth`)."""
 
     def __init__(self, dst, info: VideoInfo, quality: str = "high",
                  size: Optional[tuple] = None, encoder: Optional[str] = None,
                  max_bit_rate: Optional[int] = None, average: bool = False,
-                 frame_rate: Optional[float] = None, sessions: int = 1, device=None):
+                 frame_rate: Optional[float] = None, sessions: int = 1, device=None,
+                 video_format: str = "h264"):
         if quality not in QUALITY:
             raise ValueError(f"unknown quality '{quality}' (expected one of {sorted(QUALITY)})")
         self.dst = os.fspath(dst)
@@ -247,18 +304,20 @@ class VideoWriter:
         self.width, self.height = size or (info.width, info.height)
         if self.width % 2 or self.height % 2:
             raise ValueError(f"output dimensions must be even, got {self.width}x{self.height}")
-        self.encoder_name = encoder or pick_encoder()
+        self.encoder_name = encoder or pick_encoder(video_format)
+        self._encoder = _ENCODERS[self.encoder_name]
+        self.depth = self._encoder.depth           # bits per sample of the planes frame() takes
         self.max_bit_rate = int(max_bit_rate or max(info.bit_rate * QUALITY[quality]["cap"], 200_000))
         self.average = average
         self.frames_written = 0
         self.audio_bytes = 0
         self._closed = False
         # Two encoders taking turns with the hardware encoder, one for everything otherwise.
-        self._turns = 2 if self.encoder_name == "h264_nvenc" else 1
+        self._turns = 2 if self._encoder.on_card else 1
         self.sessions = min(max(1, int(sessions)), self._turns)
         self._device = torch.device(device) if device is not None else None
-        self.on_card = bool(self.encoder_name == "h264_nvenc" and self._device is not None
-                            and self._device.type == "cuda" and hand_over_on_card(self.width, self.height))
+        self.on_card = bool(self._encoder.on_card and self._device is not None and self._device.type == "cuda"
+                            and hand_over_on_card(self.width, self.height, self.encoder_name))
         self._accel = _card() if self.on_card else None
         self._made = 0                             # pictures made by frame(), when they stay on the card
 
@@ -283,8 +342,10 @@ class VideoWriter:
             else:
                 self._video = self._out.add_stream(self.encoder_name, rate=rate, options=self._options)
             self._video.width, self._video.height = self.width, self.height
-            self._video.pix_fmt = "cuda" if self.on_card else "yuv420p"
             cc = self._video.codec_context
+            _give_pictures(cc, self.encoder_name, self.on_card)
+            if self._encoder.tag:
+                cc.codec_tag = self._encoder.tag
             # Quality-driven by default (the ceiling is maxrate); a mean rate when asked.
             cc.bit_rate = self.max_bit_rate if average else 0
             cc.time_base = info.time_base
@@ -337,11 +398,14 @@ class VideoWriter:
                 self._workers.append((thread, waiting))
 
     def frame(self, pts: int, y: torch.Tensor, u: torch.Tensor, v: torch.Tensor):
-        """One picture ready for the encoder, timestamp in the source's time base: 8-bit
-        planes (any device) left on the card for the encoder to read there, or copied
-        straight into a frame FFmpeg owns in main memory."""
+        """One picture ready for the encoder, timestamp in the source's time base: planes of
+        :attr:`depth` bits, as ``colour.srgb_to_yuv420`` makes them (any device), left on the
+        card for the encoder to read there, or copied straight into a frame FFmpeg owns in
+        main memory."""
         if tuple(y.shape) != (self.height, self.width):
             raise ValueError(f"frame is {y.shape[1]}x{y.shape[0]}, writer expects {self.width}x{self.height}")
+        if y.dtype != (torch.uint8 if self.depth == 8 else torch.int16):
+            raise ValueError(f"planes of {self.depth} bits are expected, not {y.dtype}")
         if self.on_card:
             self._made += 1
             if self._made == SEGMENT_FRAMES + 1 and self._turns > 1:
@@ -460,7 +524,8 @@ class VideoWriter:
         own = self._video.codec_context
         cc = av.CodecContext.create(self.encoder_name, "w", hwaccel=self._accel) if self.on_card \
             else av.CodecContext.create(self.encoder_name, "w")
-        cc.width, cc.height, cc.pix_fmt = self.width, self.height, "cuda" if self.on_card else "yuv420p"
+        cc.width, cc.height = self.width, self.height
+        _give_pictures(cc, self.encoder_name, self.on_card)
         cc.framerate, cc.time_base = own.framerate, own.time_base
         cc.bit_rate = self.max_bit_rate if self.average else 0
         cc.options = dict(self._options)

@@ -47,6 +47,7 @@ _OWN_RESULT = re.compile(r"_SDR(-\d+)?$")          # what output_base() names it
 IMAGE_EXTENSIONS = (".jxr",)
 VIDEO_EXTENSIONS = (".mp4", ".mkv", ".mov")
 IMAGE_FORMATS = ("JPEG", "TIFF", "Both")
+VIDEO_FORMATS = ("h264", "hevc10")             # what plays everywhere, and ten bits by an NVIDIA card
 VIDEO_QUALITIES = ("high", "balanced", "compact")
 VIDEO_HEIGHTS = (0, 1080, 720)                 # 0 keeps the size of the source
 VIDEO_FRAME_RATES = (0, 120, 60, 30)           # 0 keeps every frame of the source
@@ -73,6 +74,7 @@ class Options:
     sharpness: float = 25.0                    # 0-100
     ai_color: float = 0.0                      # 0-100
     image_format: str = "JPEG"
+    video_format: str = "h264"
     video_quality: str = "high"
     video_height: int = 0
     video_fps: int = 0                         # frames per second at most; 0 keeps them all
@@ -116,7 +118,7 @@ class Options:
         return VideoSettings(render=self.render_settings("video", screen, white_nits), quality=self.video_quality,
                              out_height=self.video_height or None,
                              frame_rate=float(self.video_fps) if self.video_fps else None,
-                             motion_blur=bool(self.video_blur and self.video_fps),
+                             motion_blur=bool(self.video_blur and self.video_fps), video_format=self.video_format,
                              pre_gamma=self.pre_gamma, exposure=self.exposure)
 
     def picture_key(self, screen: str = "") -> tuple:
@@ -161,6 +163,8 @@ class Options:
             options.operator = ""
         if options.image_format not in IMAGE_FORMATS:
             options.image_format = "JPEG"
+        if options.video_format not in VIDEO_FORMATS:
+            options.video_format = "h264"
         if options.video_quality not in VIDEO_QUALITIES:
             options.video_quality = "high"
         if options.video_height not in VIDEO_HEIGHTS:
@@ -282,7 +286,8 @@ def describe_output(kind: str, options: Options) -> str:
         size = "original size" if not options.video_height else f"{options.video_height}p"
         rate = f", {options.video_fps} fps at most" if options.video_fps else ""
         rate += ", motion blur" if options.video_fps and options.video_blur else ""
-        return f"MP4, {options.video_quality} quality, {size}{rate}, {where}"
+        codec = "HEVC 10-bit, " if options.video_format == "hevc10" else ""
+        return f"MP4, {codec}{options.video_quality} quality, {size}{rate}, {where}"
     what = {"JPEG": "JPEG", "TIFF": "TIFF", "Both": "JPEG and TIFF"}[options.image_format]
     return f"{what}, {where}"
 

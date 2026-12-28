@@ -1,10 +1,12 @@
 """Reading HDR10 clips and writing SDR ones."""
 import os
 
+import av
 import pytest
 import torch
 
 import video_clips as clips
+from hdr_blaster.video import writer
 from hdr_blaster.video.reader import UnsupportedVideo, check_supported, probe, read_frames
 from hdr_blaster.video.writer import QUALITY, VideoWriter, pick_encoder
 
@@ -172,6 +174,141 @@ def test_quality_levels_and_encoder_choice():
     assert QUALITY["high"]["cap"] < 1.0, "the result must stay lighter than the source"
     assert QUALITY["high"]["cap"] > QUALITY["balanced"]["cap"] > QUALITY["compact"]["cap"]
     assert pick_encoder() in ("h264_nvenc", "libx264")
+
+
+def test_the_options_of_h264_are_the_ones_it_always_had():
+    """What decides every H.264 file, written out: a change here changes files already made."""
+    peaks = {"maxrate": "9000000", "bufsize": "18000000"}
+    assert writer.encoder_options("h264_nvenc", "high", 9_000_000) == {
+        "preset": "p6", "tune": "hq", "rc": "vbr", "cq": "18", "profile": "high", "spatial-aq": "1",
+        "temporal-aq": "1", "forced-idr": "1", **peaks}
+    assert writer.encoder_options("libx264", "compact", 9_000_000) == {
+        "preset": "medium", "crf": "27", "profile": "high", **peaks}
+    mean = {"maxrate": "13500000", "bufsize": "9000000"}
+    assert writer.encoder_options("h264_nvenc", "high", 9_000_000, average=True) == {
+        "preset": "p6", "tune": "hq", "rc": "vbr", "profile": "high", "spatial-aq": "1", "temporal-aq": "1",
+        "forced-idr": "1", **mean}
+    assert writer.encoder_options("libx264", "high", 9_000_000, average=True) == {
+        "preset": "medium", "profile": "high", **mean}
+
+
+# ------------------------------------------------------------------ HEVC, ten bits
+
+needs_hevc = pytest.mark.skipif(not writer.nvenc_available("hevc_nvenc"),
+                                reason="HEVC 10-bit is written by an NVIDIA card only")
+
+
+def ten_bit_planes(height, width, device, luma=None, chroma=(530, 480)):
+    """Codes that eight bits cannot hold: not multiples of four."""
+    y = (torch.arange(width, device=device) * 3 % 877 + 64).expand(height, width) if luma is None \
+        else torch.full((height, width), luma, device=device)
+    u, v = (torch.full((height // 2, width // 2), c, device=device, dtype=torch.int16) for c in chroma)
+    return y.to(torch.int16).contiguous(), u, v
+
+
+def write_hevc(src, dst, device, count=20, luma=None, **kwargs):
+    out = VideoWriter(dst, probe(src), video_format="hevc10", **kwargs)
+    for frame in read_frames(src, device, on_packet=out.copy_packet):
+        out.write(frame.pts, *ten_bit_planes(out.height, out.width, device, luma))
+    out.close()
+    return out
+
+
+@needs_hevc
+def test_hevc_is_written_in_ten_bits_with_the_colours_times_and_sound_of_h264(clip, device, tmp_path):
+    src, _ = clip
+    dst = tmp_path / "ten.mp4"
+    out = write_hevc(src, dst, device)
+    assert (out.encoder_name, out.depth) == ("hevc_nvenc", 10)
+    told, source = clips.describe(dst), clips.describe(src)
+    assert (told["codec"], told["pix_fmt"], told["width"], told["height"]) == ("hevc", "yuv420p10le", 256, 144)
+    assert (told["range"], told["matrix"], told["trc"], told["primaries"]) == (1, 1, 13, 1)
+    assert told["pts_s"] == pytest.approx(source["pts_s"], abs=1e-4)
+    assert (told["audio_packets"], told["audio_bytes"]) == (source["audio_packets"], source["audio_bytes"])
+    with av.open(str(dst)) as container:
+        stream = container.streams.video[0]
+        assert stream.codec_context.profile == "Main 10"
+        assert stream.codec_context.codec_tag == "hvc1", "the name Apple's players ask for"
+
+
+@needs_hevc
+@pytest.mark.parametrize("luma", [66, 401, 939])
+def test_the_ten_bits_reach_the_file(clip, device, tmp_path, luma):
+    """A flat picture, whose codes fall between two eight-bit ones, comes back as it was."""
+    src, _ = clip
+    dst = tmp_path / "flat.mp4"
+    write_hevc(src, dst, device, luma=luma)
+    with av.open(str(dst)) as container:
+        for frame in container.decode(video=0):
+            planes = [torch.frombuffer(bytearray(p), dtype=torch.int16).view(p.height, -1)[:, :p.width] for p in frame.planes]
+            for plane, code in zip(planes, (luma, 530, 480)):
+                assert int((plane - code).abs().max()) <= 1
+
+
+@needs_hevc
+def test_every_option_given_to_the_hevc_encoder_is_one_it_knows(clip, device, tmp_path, monkeypatch):
+    """An option under a name the encoder does not know is dropped without a word: written
+    with underscores, the two "aq" ones are. What an option does shows when it is taken out."""
+    src, _ = clip
+    real = writer.encoder_options
+    noise = torch.randint(64, 941, (144, 256), device=device, dtype=torch.int16,
+                          generator=torch.Generator(device=device).manual_seed(2))
+    noise[:, :128] = 500                                        # flat beside busy: what these options are about
+
+    def file_without(name):
+        monkeypatch.setattr(writer, "encoder_options", lambda *a, **k: {o: v for o, v in real(*a, **k).items() if o != name})
+        out = VideoWriter(tmp_path / f"{name}.mp4", probe(src), video_format="hevc10", max_bit_rate=50_000_000)
+        for i in range(20):
+            _, u, v = ten_bit_planes(144, 256, device)
+            out.write(i * 1500, torch.roll(noise, i, 0), u, v)
+        out.close()
+        return (tmp_path / f"{name}.mp4").read_bytes()
+
+    complete = file_without("nothing")
+    assert complete == file_without("nothing at all"), "the same pictures give the same file"
+    for name in ("preset", "cq", "spatial-aq"):
+        assert file_without(name) != complete, f"{name} does nothing"
+    # "temporal-aq" shows on real recordings (measured), not on so small a clip: its name alone is held to.
+    assert "temporal-aq" in real("hevc_nvenc", "high", 1) and not any("_" in o for o in real("hevc_nvenc", "high", 1))
+
+
+@needs_hevc
+def test_hevc_quality_levels_and_ceilings(clip, tmp_path):
+    levels = [writer.encoder_options("hevc_nvenc", quality, 9_000_000)["cq"] for quality in ("high", "balanced", "compact")]
+    assert levels == ["19", "23", "27"]
+    assert "cq" not in writer.encoder_options("hevc_nvenc", "high", 9_000_000, average=True)
+    src, _ = clip
+    for quality in QUALITY:
+        ceilings = []
+        for video_format in writer.VIDEO_FORMATS:
+            out = VideoWriter(tmp_path / "x.mp4", probe(src), quality=quality, video_format=video_format)
+            ceilings.append(out.max_bit_rate)
+            out.abort()
+        assert ceilings[0] == ceilings[1], "never heavier than the source, by the same rule"
+
+
+def test_without_a_card_that_writes_it_hevc_is_refused_and_nothing_else_is_written(clip, tmp_path, monkeypatch):
+    src, _ = clip
+    monkeypatch.setattr(writer, "nvenc_available", lambda encoder="h264_nvenc": encoder == "h264_nvenc")
+    with pytest.raises(UnsupportedVideo, match="HEVC 10-bit.*H.264"):
+        VideoWriter(tmp_path / "ten.mp4", probe(src), video_format="hevc10")
+    assert writer.pick_encoder() == "h264_nvenc", "H.264 has nothing to do with it"
+    monkeypatch.setattr(writer, "nvenc_available", lambda encoder="h264_nvenc": False)
+    assert writer.pick_encoder() == "libx264"
+    with pytest.raises(ValueError, match="mpeg2"):
+        VideoWriter(tmp_path / "old.mp4", probe(src), video_format="mpeg2")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_cpu_edition_never_asks_the_card(monkeypatch):
+    writer.nvenc_available.cache_clear()
+    monkeypatch.setattr("sys.frozen", True, raising=False)
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(av.CodecContext, "create", lambda *a, **k: pytest.fail("the card was asked"), raising=False)
+    try:
+        assert not writer.nvenc_available() and not writer.nvenc_available("hevc_nvenc")
+    finally:
+        writer.nvenc_available.cache_clear()
 
 
 def test_a_failed_final_rename_leaves_no_partial_file(clip, device, tmp_path, monkeypatch):

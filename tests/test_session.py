@@ -80,6 +80,20 @@ def test_output_description_is_plain_english():
         "MP4, high quality, original size, 60 fps at most, next to the source"
 
 
+def test_the_format_of_a_video_is_h264_unless_hevc_is_asked_for():
+    from hdr_blaster.video import writer
+
+    assert session.VIDEO_FORMATS == writer.VIDEO_FORMATS == ("h264", "hevc10")
+    assert Options().video_format == Options().video_settings().video_format == "h264"
+    ten = Options(video_format="hevc10")
+    assert ten.video_settings().video_format == "hevc10"
+    assert Options.from_dict(ten.to_dict()) == ten
+    assert Options.from_dict({"video_format": "av1"}).video_format == "h264"
+    assert ten.picture_key() == Options().picture_key(), "the pictures rendered are the same ones"
+    assert session.describe_output("video", ten) == "MP4, HEVC 10-bit, high quality, original size, next to the source"
+    assert session.describe_output("image", ten) == "JPEG, next to the source"
+
+
 def test_the_frame_rate_of_a_video_is_original_120_60_or_30():
     assert session.VIDEO_FRAME_RATES == (0, 120, 60, 30)
     assert Options().video_settings().frame_rate is None, "every frame, unless asked otherwise"

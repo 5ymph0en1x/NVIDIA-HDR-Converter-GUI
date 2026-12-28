@@ -167,3 +167,41 @@ def test_the_engine_measures_the_same_scene_through_hdr10(engine, get_linear, de
     # Measured 30.7 and 31.3 dB, and 30.8 and 31.6 dB when the video frame is rendered with
     # the photo's own peak: the loss is the chroma of the sharp edges, not the measurement.
     assert psnr >= 29.5, f"PSNR {psnr:.1f} dB (4:2:0 chroma loss on sharp edges is expected, not more)"
+
+
+# ----------------------------------------------------------- planes of ten bits
+
+def test_ten_bit_planes_hold_the_code_values_of_the_standard(device):
+    """BT.709, limited range, ten bits: luma from 64 to 940, colour differences around 512, up to 960."""
+    def codes(r, g, b):
+        srgb = torch.tensor([r, g, b], device=device, dtype=torch.float32).view(1, 3, 1, 1).expand(1, 3, 4, 4)
+        planes = srgb_to_yuv420(srgb, 10)
+        assert all(p.dtype == torch.int16 for p in planes)
+        assert [tuple(p.shape) for p in planes] == [(4, 4), (2, 2), (2, 2)]
+        return tuple(int(p[0, 0]) for p in planes)
+
+    assert codes(0, 0, 0) == (64, 512, 512)
+    assert codes(1, 1, 1) == (940, 512, 512)
+    assert codes(0, 0, 1) == (127, 960, 471)
+    assert codes(1, 0, 0) == (250, 409, 960)
+    assert codes(2, -1, -1) == codes(1, 0, 0), "what is beyond the picture's range is brought back to it"
+
+
+def test_ten_bit_planes_are_the_eight_bit_ones_before_they_are_rounded(device):
+    srgb = torch.rand(1, 3, 64, 96, device=device, generator=torch.Generator(device=device).manual_seed(5))
+    for ten, eight in zip(srgb_to_yuv420(srgb, 10), srgb_to_yuv420(srgb, 8)):
+        assert float((ten.float() / 4 - eight.float()).abs().max()) <= 0.5 + 0.125 + 1e-3
+        assert int((ten % 4 != 0).sum()) > ten.numel() // 2, "and not the eight-bit ones made larger"
+    for named, plain in zip(srgb_to_yuv420(srgb, 8), srgb_to_yuv420(srgb)):
+        assert torch.equal(named, plain) and plain.dtype == torch.uint8, "eight bits unless asked otherwise"
+
+
+def test_a_gradient_keeps_four_times_as_many_steps_in_ten_bits(device):
+    ramp = torch.linspace(0, 1, 4096, device=device).view(1, 1, 1, -1).expand(1, 3, 2, 4096)
+    assert len(srgb_to_yuv420(ramp, 8)[0].unique()) == 220
+    assert len(srgb_to_yuv420(ramp, 10)[0].unique()) == 877
+
+
+def test_no_other_depth_is_made(device):
+    with pytest.raises(ValueError, match="9"):
+        srgb_to_yuv420(torch.zeros(1, 3, 4, 4, device=device), 9)

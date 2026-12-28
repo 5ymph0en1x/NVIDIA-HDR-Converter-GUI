@@ -74,6 +74,9 @@ def test_each_fused_stage_gives_the_bits_of_the_plain_stage(size, full_range, ca
                 assert fused._identical(picture, chain._faithful_srgb(linear, torch.tensor(peak, device=card), WHITE)), \
                     f"Faithful rendering, peak {peak} x white, codes {low}-{high}"
             assert fused._identical(colour.srgb_to_yuv420(picture), chain._srgb_to_yuv420(picture)), "8-bit planes"
+            assert fused._identical(colour.srgb_to_yuv420(picture, 10), chain._srgb_to_yuv420(picture, 10)), "10-bit planes"
+            for case in chain._hard_pictures(picture):
+                assert fused._identical(colour.srgb_to_yuv420(*case, 10), chain._srgb_to_yuv420(*case, 10)), "10 bits, difficult"
 
 
 @needs_card
@@ -107,7 +110,7 @@ def test_a_stage_is_used_only_after_it_has_given_the_plain_bits(card, video_engi
         picture = plain_picture(video_engine, scrgb_to_engine(colour.yuv_to_scrgb(y, u, v, fmt)), 2.0, card)
         expected = colour.srgb_to_yuv420(picture)
         calls, real = [], chain._srgb_to_yuv420
-        monkeypatch.setattr(chain, "_srgb_to_yuv420", lambda srgb: calls.append(1) or real(srgb))
+        monkeypatch.setattr(chain, "_srgb_to_yuv420", lambda *args: calls.append(1) or real(*args))
         caplog.set_level(logging.INFO)
         assert fused._identical(chain.srgb_to_yuv420(picture), expected)
         checked = len(calls)
@@ -291,7 +294,7 @@ def test_a_card_whose_fused_stages_disagree_converts_the_plain_way(wide_clip, ca
             out[0, 0, 3, 3] += 1e-3
             return out
         monkeypatch.setattr(broken, name, off)
-    monkeypatch.setattr(broken, "_srgb_to_yuv420", lambda srgb: (_ for _ in ()).throw(RuntimeError("cannot compile")))
+    monkeypatch.setattr(broken, "_srgb_to_yuv420", lambda *args: (_ for _ in ()).throw(RuntimeError("cannot compile")))
     convert_video(wide_clip, tmp_path / "plain.mp4", chosen, card, engine=video_engine, reference=True)
     monkeypatch.setattr(fused, "chain_for", lambda device: broken)
     caplog.set_level(logging.WARNING)

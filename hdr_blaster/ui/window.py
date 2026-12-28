@@ -41,6 +41,7 @@ class MainWindow(QMainWindow):
     _encode = Signal(int, str, object, str)
     _convert = Signal(object, object, str)
     _thumbnail = Signal(str, str, object, str)
+    _find_formats = Signal()
 
     def __init__(self, settings_path: str = ""):
         super().__init__()
@@ -64,6 +65,8 @@ class MainWindow(QMainWindow):
         self._run_options = {}
         self._job_index = self._job_total = 0
         self._panel_open = False
+        self._hevc10 = None                        # whether HEVC 10-bit can be written here: asked when it matters
+        self._formats_asked = False
         self._passes = []                          # what the file being converted was read for, before its rendering
         # The window moved, or came back to the front: once it has settled, see whether SDR
         # white still stands for what the picture on screen was made for.
@@ -238,6 +241,8 @@ class MainWindow(QMainWindow):
         # That thread waits for the engine (PyTorch) as it starts; the window does not: the
         # engine takes seconds to load, and the window has nothing to compute until a file comes.
         self.backend.ready.connect(self.panel.set_cuda)
+        self._find_formats.connect(self.backend.find_formats)
+        self.backend.formats_ready.connect(self._on_formats)
         self.thread.started.connect(self.backend.load)
         self.thread.start()
 
@@ -266,6 +271,8 @@ class MainWindow(QMainWindow):
             self.notify("Already in the list.", kind="info")
         if added:
             self.select(first_new)
+            if any(item.kind == "video" for item in self.queue.items):
+                self._ask_formats()
             # the file shown gives its own picture to its row; the others are read behind
             for item in self.queue.items[first_new + 1:]:
                 self._ask_thumbnail(item)
@@ -347,7 +354,29 @@ class MainWindow(QMainWindow):
         self.backend.latest_show += 1
         self._asked_box = self.viewer.picture_box()
         self._show.emit(self.backend.latest_show, item.path, item.kind, self._time(),
-                        self.options.to_dict(), self._asked_box, self.viewer.hdr_ready(), self._screen())
+                        self._possible().to_dict(), self._asked_box, self.viewer.hdr_ready(), self._screen())
+
+    # ------------------------------------------------------- the video formats
+    def _ask_formats(self) -> None:
+        """Ask once whether the card writes HEVC 10-bit: with the first video, behind its
+        picture, or once the settings are open. Not at launch (see ``Backend.find_formats``)."""
+        if not self._formats_asked:
+            self._formats_asked = True
+            self._find_formats.emit()
+
+    def _on_formats(self, hevc10: bool) -> None:
+        said = self._possible().video_format
+        self._hevc10 = hevc10
+        self.panel.set_hevc10(hevc10)
+        if self._possible().video_format != said and not self._converting:
+            self._request_show()                   # the picture's label names the format
+        self._refresh()
+
+    def _possible(self) -> Options:
+        """The options as this machine can carry them out. The user's own are left as chosen."""
+        if self._hevc10 is False and self.options.video_format == "hevc10":
+            return replace(self.options, video_format="h264")
+        return self.options
 
     def _screen(self) -> str:
         """The monitor that presents both halves of the comparison."""
@@ -392,7 +421,7 @@ class MainWindow(QMainWindow):
         self.backend.encode_token += 1
         self._encoding_preview = True
         self.encoded_button.setText("Cancel MP4 preview")
-        self._encode.emit(self.backend.encode_token, item.path, self.options.to_dict(), self._screen())
+        self._encode.emit(self.backend.encode_token, item.path, self._possible().to_dict(), self._screen())
 
     def _encoded_progress(self, token, percent):
         if self._encoding_preview and token == self.backend.encode_token:
@@ -416,8 +445,10 @@ class MainWindow(QMainWindow):
         self._analysed_for = None
         self.viewer.set_note("updating" if self.viewer.has_picture() else "loading")
         self._request_show()
+        if item.kind == "video":
+            self._ask_formats()
         if item.kind == "video" and not self._converting:
-            self._analyse.emit(self.backend.analysis_token, item.path, self.options.to_dict(), self._screen())
+            self._analyse.emit(self.backend.analysis_token, item.path, self._possible().to_dict(), self._screen())
 
     def _on_preview(self, request: int, before, after, facts) -> None:
         item = self.queue.current
@@ -442,7 +473,7 @@ class MainWindow(QMainWindow):
         self._fit_picture()
 
     def _ask_thumbnail(self, item) -> None:
-        self._thumbnail.emit(item.path, item.kind, self.options.to_dict(), self._screen())
+        self._thumbnail.emit(item.path, item.kind, self._possible().to_dict(), self._screen())
 
     def _on_thumbnail_refused(self, path: str, message: str) -> None:
         """A file read for its row turned out not to be one this program converts (a video
@@ -530,8 +561,8 @@ class MainWindow(QMainWindow):
         if item is not None and item.kind == "image":
             picture_changed |= options.image_format != self.options.image_format
         elif item is not None and item.kind == "video":
-            picture_changed |= (options.video_height, options.video_fps, options.video_quality) != (
-                self.options.video_height, self.options.video_fps, self.options.video_quality)
+            picture_changed |= (options.video_height, options.video_fps, options.video_quality, options.video_format) != (
+                self.options.video_height, self.options.video_fps, self.options.video_quality, self.options.video_format)
         histogram_changed = options.show_histogram != self.options.show_histogram
         self.options = options
         for name, value in options.to_dict().items():
@@ -563,7 +594,7 @@ class MainWindow(QMainWindow):
         self._refresh()
         # Freeze the export white once for every item, including files never previewed.
         screen = self._screen()
-        self._run_options = dict(self.options.to_dict(), white_nits=self.options.export_white(screen))
+        self._run_options = dict(self._possible().to_dict(), white_nits=self.options.export_white(screen))
         self._convert.emit(jobs, self._run_options, screen)
 
     def cancel(self) -> None:
@@ -673,14 +704,14 @@ class MainWindow(QMainWindow):
         self.panel.setEnabled(not self._converting)
         saved = False
         if item and item.outputs and self._facts and self._facts.get("path") == item.path:
-            settings = dict(self.options.to_dict(), white_nits=self._facts["export_white_nits"])
+            settings = dict(self._possible().to_dict(), white_nits=self._facts["export_white_nits"])
             saved = item.output_settings == settings and not self._converting
         if saved:
             count = len(self._saved_paths) if item.path in self._saved_paths else 1
             text = f"Saved {count} files" if count > 1 else f"Saved {os.path.basename(item.outputs[0])}"
             self.bar.set_summary(text, done=True, tooltip=os.linesep.join(item.outputs))
         else:
-            self.bar.set_summary(describe_output(item.kind, self.options) if item else "")
+            self.bar.set_summary(describe_output(item.kind, self._possible()) if item else "")
         self.bar.cancel.setVisible(self._converting)
         self.bar.reveal.setVisible(saved)
         if not self._converting:
@@ -763,6 +794,8 @@ class MainWindow(QMainWindow):
         if not self._queue_open and self._slide_queue.state() != QPropertyAnimation.Running:
             self.queue_panel.hide()
         self._place_panel()
+        if self._panel_open and self._slide.state() != QPropertyAnimation.Running:
+            self._ask_formats()                    # the panel is in place: nothing moves that could stutter
 
     def _follow_panel(self, *_args) -> None:
         """The picture gives way to the panels instead of being covered by them."""

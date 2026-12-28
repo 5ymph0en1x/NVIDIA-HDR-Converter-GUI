@@ -577,7 +577,7 @@ def test_without_any_nvidia_card_the_fast_way_still_writes_the_same_pictures(cli
     engine = make_engine(cpu)
     asked = []
     monkeypatch.setattr(reader, "hardware_decoding", lambda path: asked.append(path) or True)
-    monkeypatch.setattr(writer, "pick_encoder", lambda: "libx264")
+    monkeypatch.setattr(writer, "pick_encoder", lambda *_: "libx264")
     chosen = VideoSettings(render=RenderSettings(method="faithful", white_nits=300.0))
     plain = convert_video(clip, tmp_path / "plain.mp4", chosen, cpu, engine=engine, reference=True)
     fast = convert_video(clip, tmp_path / "fast.mp4", chosen, cpu, engine=engine)

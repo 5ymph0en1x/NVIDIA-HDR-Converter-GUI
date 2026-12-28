@@ -66,6 +66,25 @@ def test_the_video_command_renders_faithful_unless_told_otherwise(tmp_path):
     assert "method=faithful" not in done.stdout and (tmp_path / "clip_SDR-2.mp4").exists()
 
 
+def test_the_video_command_writes_hevc_when_told_to_and_says_so_when_it_cannot(tmp_path, monkeypatch, capsys):
+    import video_clips as clips
+    from hdr_blaster.cli import _cli_convert_video
+    from hdr_blaster.video import writer
+
+    clip = tmp_path / "clip.mp4"
+    clips.make_clip(clip, frames=8, audio_streams=0)
+    if writer.nvenc_available("hevc_nvenc"):
+        assert _cli_convert_video(["--convert-video", str(clip), "--codec", "hevc10"]) == 0
+        assert "encoder=hevc_nvenc" in capsys.readouterr().out
+        assert clips.describe(tmp_path / "clip_SDR.mp4")["pix_fmt"] == "yuv420p10le"
+        (tmp_path / "clip_SDR.mp4").unlink()
+    monkeypatch.setattr(writer, "nvenc_available", lambda encoder="h264_nvenc": False)
+    assert _cli_convert_video(["--convert-video", str(clip), "--codec", "hevc10"]) == 2
+    said = capsys.readouterr().out
+    assert "HEVC 10-bit needs an NVIDIA graphics card" in said and "H.264" in said
+    assert [p.name for p in tmp_path.iterdir()] == ["clip.mp4"], "nothing is written in its place"
+
+
 @pytest.mark.parametrize("command", ["--convert", "--convert-video"])
 def test_target_and_custom_white_are_exclusive_and_validated(command):
     from hdr_blaster.cli import _cli_convert, _cli_convert_video

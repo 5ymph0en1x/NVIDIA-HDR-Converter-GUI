@@ -90,6 +90,7 @@ def _capture_key(file_key, options, settings, device):
 
 class Backend(QObject):
     ready = Signal(bool)                                     # the engine is loaded; a CUDA card can be used
+    formats_ready = Signal(bool)                             # HEVC 10-bit can be written on this machine
     preview_ready = Signal(int, object, object, object)     # request, before rgb8, after rgb8, facts
     preview_failed = Signal(int, str)
     analysis_progress = Signal(int, int, int)                # token, frames done, total
@@ -140,6 +141,19 @@ class Backend(QObject):
         import torch
 
         self.ready.emit(torch.cuda.is_available())
+
+    @Slot()
+    def find_formats(self) -> None:
+        """Tell the window whether HEVC 10-bit can be written here. The only sure answer is to
+        open the encoder, which holds the whole program for some 0.2 s (measured): the window
+        asks when it has a use for the answer, not as it opens."""
+        try:
+            load_engine()
+        except Exception:
+            return
+        from ..video import writer
+
+        self.formats_ready.emit(writer.nvenc_available("hevc_nvenc"))
 
     # ---------------------------------------------------------------- preview
     @Slot(int, str, str, float, object, object, bool, str)
@@ -215,7 +229,7 @@ class Backend(QObject):
             else:
                 after = preview.render_preview(engine, source, video.render, params, light=light,
                                                output_size=output_size(source, video.out_height), follow_screen=False)
-                result_tag = "SDR before H.264"
+                result_tag = "SDR before HEVC" if chosen.video_format == "hevc10" else "SDR before H.264"
 
             facts = {"kind": kind, "path": path, "result_tag": result_tag, "width": source.width, "height": source.height,
                      "time_s": source.time_s, "duration_s": source.duration_s, "final": final,

@@ -6,7 +6,7 @@ video) and kept at its real size. It is rendered at that size, as the conversion
 it, as often as the settings change; the two pictures shown are then brought to the size
 of the window in ONE resampling (see ``for_display``). Shown at the size of the file,
 the GUI uses the decoded JPEG, the quantized TIFF or the inspected MP4 frame. A live
-video adjustment shows the render before H.264 compression.
+video adjustment shows the render before the video is encoded.
 
 The first version reduced the HDR picture before rendering it, by averaging groups of
 pixels, and let the window stretch the result to its place: thin lines came out as

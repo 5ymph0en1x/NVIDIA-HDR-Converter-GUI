@@ -19,6 +19,9 @@ from hdr_blaster.video.writer import VideoWriter
 
 needs_nvenc = pytest.mark.skipif(not (torch.cuda.is_available() and writer.nvenc_available()),
                                  reason="only the hardware encoder reads pictures on the card")
+both_formats = pytest.mark.parametrize("video_format", [
+    "h264", pytest.param("hevc10", marks=pytest.mark.skipif(not writer.nvenc_available("hevc_nvenc"),
+                                                            reason="this card does not write HEVC 10-bit"))])
 
 
 @pytest.fixture(scope="module")
@@ -38,44 +41,48 @@ def wide_clip(tmp_path_factory):
     return path
 
 
-def pictures(width, height, card, count=12):
+def pictures(width, height, card, count=12, depth=8):
     g = torch.Generator(device=card).manual_seed(4)
-    base = torch.randint(16, 236, (height, width), dtype=torch.uint8, device=card, generator=g)
-    chroma = torch.randint(60, 200, (2, height // 2, width // 2), dtype=torch.uint8, device=card, generator=g)
+    codes, finer = (torch.uint8, 1) if depth == 8 else (torch.int16, 4)
+    base = torch.randint(16 * finer, 236 * finer, (height, width), dtype=codes, device=card, generator=g)
+    chroma = torch.randint(60 * finer, 200 * finer, (2, height // 2, width // 2), dtype=codes, device=card, generator=g)
     for i in range(count):
         yield torch.roll(base, shifts=(i, 3 * i), dims=(0, 1)), torch.roll(chroma[0], i, 1), torch.roll(chroma[1], i, 0)
 
 
-def encoded(path, info, card, device, size):
-    out = VideoWriter(path, info, size=size, max_bit_rate=8_000_000, device=device)
+def encoded(path, info, card, device, size, video_format="h264"):
+    out = VideoWriter(path, info, size=size, max_bit_rate=8_000_000, device=device, video_format=video_format)
     on_card = out.on_card
-    for i, (y, u, v) in enumerate(pictures(size[0], size[1], card)):
+    for i, (y, u, v) in enumerate(pictures(size[0], size[1], card, depth=out.depth)):
         out.write(i * 3000, y, u, v)
     out.close()
     return on_card, path.read_bytes()
 
 
 @needs_nvenc
+@both_formats
 @pytest.mark.parametrize("size", [(480, 272), (1920, 1080), (2560, 1440), (1280, 720)], ids=str)
-def test_the_encoder_gives_the_same_file_from_the_card_as_from_memory(size, wide_clip, card, tmp_path):
+def test_the_encoder_gives_the_same_file_from_the_card_as_from_memory(size, video_format, wide_clip, card, tmp_path):
     info = probe(wide_clip)
-    through_memory, plain = encoded(tmp_path / "memory.mp4", info, card, None, size)
-    direct, fast = encoded(tmp_path / "card.mp4", info, card, card, size)
+    through_memory, plain = encoded(tmp_path / "memory.mp4", info, card, None, size, video_format)
+    direct, fast = encoded(tmp_path / "card.mp4", info, card, card, size, video_format)
     assert through_memory is False and direct is True, "the second one really read the pictures on the card"
     assert fast == plain, "the same file, byte for byte"
 
 
 @needs_nvenc
+@both_formats
 @pytest.mark.parametrize("size", [(1918, 1082), (642, 362), (1916, 1078), (854, 480), (496, 270)], ids=str)
-def test_sizes_the_encoder_misreads_on_the_card_are_not_even_tried(size, wide_clip, card, tmp_path, monkeypatch):
+def test_sizes_the_encoder_misreads_on_the_card_are_not_even_tried(size, video_format, wide_clip, card, tmp_path,
+                                                                    monkeypatch):
     """With rows that are not a round number of bytes the encoder refuses the picture or,
     worse, misreads the card's memory and leaves the card in error for the whole program.
     Those sizes go through memory, and nothing is attempted on the card."""
     monkeypatch.setattr(writer, "_packets_of", lambda *args: pytest.fail("a trial was made on the card"))
     info = probe(wide_clip)
-    direct, fast = encoded(tmp_path / "card.mp4", info, card, card, size)
+    direct, fast = encoded(tmp_path / "card.mp4", info, card, card, size, video_format)
     assert direct is False
-    _, plain = encoded(tmp_path / "memory.mp4", info, card, None, size)
+    _, plain = encoded(tmp_path / "memory.mp4", info, card, None, size, video_format)
     assert fast == plain
     assert float(torch.arange(4, device=card).sum()) == 6.0, "the card still computes"
 
@@ -109,28 +116,29 @@ def test_pictures_stay_on_the_card_for_a_conversion_and_the_file_is_the_referenc
 
 
 @needs_nvenc
+@both_formats
 @pytest.mark.parametrize("fault", ["other packets", "cannot be done"])
-def test_a_card_that_encodes_otherwise_from_its_own_memory_goes_through_main_memory(fault, wide_clip, card, tmp_path,
-                                                                                 monkeypatch, caplog):
+def test_a_card_that_encodes_otherwise_from_its_own_memory_goes_through_main_memory(fault, video_format, wide_clip, card,
+                                                                                 tmp_path, monkeypatch, caplog):
     """Like every short cut here: used only once it has been seen to give the same thing."""
     writer._card_checked.clear()
     real = writer._packets_of
 
-    def trial(width, height, on_card):
+    def trial(width, height, on_card, encoder):
         if on_card and fault == "cannot be done":
             raise RuntimeError("this driver does not take pictures from the card")
-        data = real(width, height, on_card)
+        data = real(width, height, on_card, encoder)
         return data + b"x" if on_card else data
 
     monkeypatch.setattr(writer, "_packets_of", trial)
     caplog.set_level(logging.INFO)
     info = probe(wide_clip)
-    out = VideoWriter(tmp_path / "wary.mp4", info, max_bit_rate=8_000_000, device=card)
+    out = VideoWriter(tmp_path / "wary.mp4", info, max_bit_rate=8_000_000, device=card, video_format=video_format)
     try:
         assert out.on_card is False
         assert "through main memory" in caplog.text
-        for i, (y, u, v) in enumerate(pictures(info.width, info.height, card, 4)):
-            assert out.frame(i * 3000, y, u, v).format.name == "yuv420p"
+        for i, (y, u, v) in enumerate(pictures(info.width, info.height, card, 4, out.depth)):
+            assert out.frame(i * 3000, y, u, v).format.name == ("yuv420p" if video_format == "h264" else "p010le")
     finally:
         out.abort()
         writer._card_checked.clear()
